@@ -167,7 +167,7 @@ namespace HyperFetch
             _pnlInProgress.BackColor = DarkTheme.BgCanvas;
 
             // -----------------------------------------------------------------
-            // 1. TOP INFO CARD (AB Download Manager Tab Header + Key-Value Rows)
+            // 1. TOP INFO CARD (Tab Header + Key-Value Rows)
             // -----------------------------------------------------------------
             RoundedCardPanel statsCard = new RoundedCardPanel();
             statsCard.Size = new Size(636, 224);
@@ -321,7 +321,7 @@ namespace HyperFetch
             layoutStatsRows();
 
             // -----------------------------------------------------------------
-            // 2. FULL-WIDTH PILL GRADIENT PROGRESS BAR (AB Download Manager style)
+            // 2. FULL-WIDTH PILL GRADIENT PROGRESS BAR
             // -----------------------------------------------------------------
             BufferedPanel meterHost = new BufferedPanel();
             meterHost.Dock = DockStyle.Top;
@@ -877,7 +877,7 @@ namespace HyperFetch
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Failed to open file:\r\n" + ex.Message, "HyperFetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Failed to open file:\r\n" + ex.Message, "Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
@@ -907,7 +907,7 @@ namespace HyperFetch
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "Failed to open folder:\r\n" + ex.Message, "HyperFetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "Failed to open folder:\r\n" + ex.Message, "Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 

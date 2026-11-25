@@ -209,15 +209,20 @@ namespace HyperFetchSetup
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(UninstallRegKey))
             {
                 if (key == null) return;
-                key.SetValue("DisplayName", "HyperFetch Download Accelerator", RegistryValueKind.String);
+                key.SetValue("DisplayName", "Hyperfetch Download Accelerator", RegistryValueKind.String);
                 key.SetValue("DisplayVersion", AppConstants.Version, RegistryValueKind.String);
-                key.SetValue("Publisher", "HyperFetch", RegistryValueKind.String);
+                key.SetValue("Publisher", "Hyperfetch", RegistryValueKind.String);
                 key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
                 key.SetValue("DisplayIcon", mainExe, RegistryValueKind.String);
                 key.SetValue("UninstallString", "\"" + uninstallerExe + "\" --uninstall", RegistryValueKind.String);
                 key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
             }
+        }
+
+        private static void DeleteFileIfExists(string path)
+        {
+            try { if (!string.IsNullOrEmpty(path) && File.Exists(path)) File.Delete(path); } catch { }
         }
 
         public static void RunInstall(
@@ -228,16 +233,21 @@ namespace HyperFetchSetup
             bool autoStartWindows,
             Action<string> log)
         {
-            if (log != null) log("Stopping existing HyperFetch instances if running...");
+            if (log != null) log("Stopping existing Hyperfetch instances if running...");
             StopRunningProcessesInDir(installDir);
 
             int count = ExtractEmbeddedPayload(installDir, log);
             if (log != null) log("Extracted " + count + " files to " + installDir);
 
+            // Remove legacy/older-cased icon artifacts so NTFS uses clean Hyperfetch.ico.
+            DeleteFileIfExists(Path.Combine(installDir, "HyperFetch_ab_v2.ico"));
+            DeleteFileIfExists(Path.Combine(installDir, "Hyperfetch.ico"));
+
             string mainExe = Path.Combine(installDir, "HyperFetch.exe");
+            string defaultIcoPath = Path.Combine(installDir, "Hyperfetch.ico");
+            try { IconFactory.WriteMultiSizeIco(defaultIcoPath); } catch { }
             string iconPath = Path.Combine(installDir, IconFactory.ShortcutIconFileName);
-            try { IconFactory.WriteMultiSizeIco(Path.Combine(installDir, "HyperFetch.ico")); } catch { }
-            if (!File.Exists(iconPath)) iconPath = Path.Combine(installDir, "HyperFetch.ico");
+            if (!File.Exists(iconPath)) iconPath = defaultIcoPath;
             string uninstallExe = Path.Combine(installDir, "Uninstall_HyperFetch.exe");
 
             try
@@ -252,21 +262,28 @@ namespace HyperFetchSetup
 
             if (desktopShortcut)
             {
-                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "HyperFetch.lnk");
-                CreateShortcut(deskLnk, mainExe, installDir, iconPath, "HyperFetch Multi-Segment Download Manager");
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                DeleteFileIfExists(Path.Combine(desktopDir, "HyperFetch.lnk"));
+                string deskLnk = Path.Combine(desktopDir, "Hyperfetch.lnk");
+                CreateShortcut(deskLnk, mainExe, installDir, iconPath, "Hyperfetch Multi-Segment Download Manager");
                 if (log != null) log("Created Desktop shortcut: " + deskLnk);
             }
 
             if (startMenuShortcut)
             {
-                string programsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "HyperFetch");
+                string programsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                string legacyProgramsDir = Path.Combine(programsRoot, "HyperFetch");
+                DeleteFileIfExists(Path.Combine(legacyProgramsDir, "HyperFetch.lnk"));
+                DeleteFileIfExists(Path.Combine(legacyProgramsDir, "Uninstall HyperFetch.lnk"));
+
+                string programsDir = Path.Combine(programsRoot, "Hyperfetch");
                 Directory.CreateDirectory(programsDir);
-                string smLnk = Path.Combine(programsDir, "HyperFetch.lnk");
-                string unLnk = Path.Combine(programsDir, "Uninstall HyperFetch.lnk");
-                CreateShortcut(smLnk, mainExe, installDir, iconPath, "HyperFetch Multi-Segment Download Manager");
+                string smLnk = Path.Combine(programsDir, "Hyperfetch.lnk");
+                string unLnk = Path.Combine(programsDir, "Uninstall Hyperfetch.lnk");
+                CreateShortcut(smLnk, mainExe, installDir, iconPath, "Hyperfetch Multi-Segment Download Manager");
                 if (File.Exists(uninstallExe))
                 {
-                    CreateShortcut(unLnk, uninstallExe, installDir, iconPath, "Uninstall HyperFetch");
+                    CreateShortcut(unLnk, uninstallExe, installDir, iconPath, "Uninstall Hyperfetch");
                 }
                 if (log != null) log("Created Start Menu shortcuts.");
             }
@@ -286,7 +303,7 @@ namespace HyperFetchSetup
 
             RegisterUninstaller(installDir, mainExe, uninstallExe);
             IconFactory.NotifyShellIconCacheRefresh();
-            if (log != null) log("[OK] HyperFetch installation completed.");
+            if (log != null) log("[OK] Hyperfetch installation completed.");
         }
 
         public static void RunUninstall(string installDirHint)
@@ -328,17 +345,24 @@ namespace HyperFetchSetup
 
             try
             {
-                string deskLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "HyperFetch.lnk");
-                if (File.Exists(deskLnk)) File.Delete(deskLnk);
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                DeleteFileIfExists(Path.Combine(desktopDir, "HyperFetch.lnk"));
+                DeleteFileIfExists(Path.Combine(desktopDir, "Hyperfetch.lnk"));
             }
             catch { }
 
             try
             {
-                string smDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "HyperFetch");
+                string programsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                string smDir = Path.Combine(programsRoot, "Hyperfetch");
                 if (Directory.Exists(smDir)) Directory.Delete(smDir, true);
+                string legacySmDir = Path.Combine(programsRoot, "HyperFetch");
+                if (Directory.Exists(legacySmDir)) Directory.Delete(legacySmDir, true);
             }
             catch { }
+
+            DeleteFileIfExists(Path.Combine(installDir, "HyperFetch_ab_v2.ico"));
+            DeleteFileIfExists(Path.Combine(installDir, "Hyperfetch.ico"));
 
             if (Directory.Exists(installDir))
             {
@@ -410,8 +434,8 @@ namespace HyperFetchSetup
         private void InitializeUi()
         {
             this.Text = _isUninstallMode
-                ? "Uninstall HyperFetch v" + AppConstants.Version
-                : "HyperFetch Setup v" + AppConstants.Version;
+                ? "Uninstall Hyperfetch v" + AppConstants.Version
+                : "Hyperfetch Setup v" + AppConstants.Version;
             this.Size = new Size(660, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -458,7 +482,7 @@ namespace HyperFetchSetup
 
             _lblTitle = new BufferedLabel
             {
-                Text = _isUninstallMode ? "Uninstall HyperFetch" : "HyperFetch Setup",
+                Text = _isUninstallMode ? "Uninstall Hyperfetch" : "Hyperfetch Setup",
                 Location = new Point(72, 13),
                 Size = new Size(340, 22),
                 Font = DarkTheme.Display(12F, FontStyle.Bold),
@@ -470,7 +494,7 @@ namespace HyperFetchSetup
             _lblSub = new BufferedLabel
             {
                 Text = _isUninstallMode
-                    ? "Remove HyperFetch application, shortcuts, startup entry, and browser hosts."
+                    ? "Remove Hyperfetch application, shortcuts, startup entry, and browser hosts."
                     : "Desktop download accelerator · Browser bridge · Chrome extension",
                 Location = new Point(72, 37),
                 Size = new Size(390, 18),
@@ -595,8 +619,8 @@ namespace HyperFetchSetup
             _chkDesktop = MakeCheck("Create Desktop shortcut", 20, 62, true);
             _chkStartMenu = MakeCheck("Create Start Menu shortcut", 310, 62, true);
             _chkBrowser = MakeCheck("Register Chrome / Edge / Brave extension", 20, 88, true);
-            _chkAutostart = MakeCheck("Run HyperFetch at Windows startup (tray)", 310, 88, false);
-            _chkLaunchNow = MakeCheck("Launch HyperFetch after setup completes", 20, 114, true);
+            _chkAutostart = MakeCheck("Run Hyperfetch at Windows startup (tray)", 310, 88, false);
+            _chkLaunchNow = MakeCheck("Launch Hyperfetch after setup completes", 20, 114, true);
 
             card.Controls.AddRange(new Control[] { _chkDesktop, _chkStartMenu, _chkBrowser, _chkAutostart, _chkLaunchNow });
 
@@ -609,7 +633,7 @@ namespace HyperFetchSetup
                 ForeColor = DarkTheme.TextSecondary,
                 BorderStyle = BorderStyle.None,
                 Font = DarkTheme.Mono(8.5F, FontStyle.Regular),
-                Text = "Ready to install HyperFetch into your user profile (no UAC prompt needed).\r\nClick 'Install HyperFetch' below to begin."
+                Text = "Ready to install Hyperfetch into your user profile (no UAC prompt needed).\r\nClick 'Install Hyperfetch' below to begin."
             };
             DarkTheme.ApplyDarkScrollbars(_txtLog);
             _logBox = DarkTheme.CreateRoundedInputContainer(_txtLog, 20, 148, 574, 186, 10);
@@ -645,7 +669,7 @@ namespace HyperFetchSetup
             card.Controls.Add(_btnCopyChrome);
 
             _btnInstall = DarkTheme.CreateRoundedActionButton(
-                "Install HyperFetch", 316, 352, 170, 36, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
+                "Install Hyperfetch", 316, 352, 170, 36, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
             _btnInstall.IconName = "cloud-down";
             _btnInstall.CornerRadius = 18;
             _btnInstall.Click += (s, e) => ExecuteInstallUi();
@@ -663,9 +687,9 @@ namespace HyperFetchSetup
         {
             _lblUninstallWarn = new BufferedLabel
             {
-                Text = "Are you sure you want to uninstall HyperFetch?\r\n\r\n" +
+                Text = "Are you sure you want to uninstall Hyperfetch?\r\n\r\n" +
                        "Install location: " + _uninstallDirHint + "\r\n\r\n" +
-                       "This will stop running HyperFetch processes, remove Desktop and Start Menu shortcuts, " +
+                       "This will stop running Hyperfetch processes, remove Desktop and Start Menu shortcuts, " +
                        "unregister browser native messaging hosts, and remove the program directory.",
                 Location = new Point(22, 22),
                 Size = new Size(568, 114),
@@ -684,14 +708,14 @@ namespace HyperFetchSetup
                 ForeColor = DarkTheme.TextSecondary,
                 BorderStyle = BorderStyle.None,
                 Font = DarkTheme.Mono(8.5F, FontStyle.Regular),
-                Text = "Ready to uninstall HyperFetch from:\r\n" + _uninstallDirHint
+                Text = "Ready to uninstall Hyperfetch from:\r\n" + _uninstallDirHint
             };
             DarkTheme.ApplyDarkScrollbars(_txtLog);
             _logBox = DarkTheme.CreateRoundedInputContainer(_txtLog, 20, 148, 574, 186, 10);
             card.Controls.Add(_logBox);
 
             _btnInstall = DarkTheme.CreateRoundedActionButton(
-                "Uninstall HyperFetch", 310, 352, 176, 36, DarkTheme.AccentDanger, DarkTheme.Display(9F, FontStyle.Bold));
+                "Uninstall Hyperfetch", 310, 352, 176, 36, DarkTheme.AccentDanger, DarkTheme.Display(9F, FontStyle.Bold));
             _btnInstall.Variant = ButtonVariant.Danger;
             _btnInstall.IconName = "trash";
             _btnInstall.CornerRadius = 18;
@@ -870,7 +894,7 @@ namespace HyperFetchSetup
                         _stepIndex = 0;
                         _stepBar.Invalidate();
                         AppendLog("[ERROR] " + errorMsg);
-                        _btnInstall.Text = "Install HyperFetch";
+                        _btnInstall.Text = "Install Hyperfetch";
                         _btnInstall.Enabled = true;
                         _btnBrowse.Enabled = true;
                         _txtInstallDir.Enabled = true;
@@ -926,7 +950,7 @@ namespace HyperFetchSetup
             _btnInstall.Text = "Removing...";
             _btnClose.Enabled = false;
             _txtLog.Clear();
-            AppendLog("Removing HyperFetch from: " + _uninstallDirHint);
+            AppendLog("Removing Hyperfetch from: " + _uninstallDirHint);
 
             Task.Run(() =>
             {
@@ -947,14 +971,14 @@ namespace HyperFetchSetup
                     {
                         AppendLog("[ERROR] " + errorMsg);
                         _btnInstall.Enabled = true;
-                        _btnInstall.Text = "Uninstall HyperFetch";
+                        _btnInstall.Text = "Uninstall Hyperfetch";
                         _btnClose.Enabled = true;
                         return;
                     }
                     _completed = true;
                     _stepIndex = 2;
                     _stepBar.Invalidate();
-                    AppendLog("[OK] HyperFetch has been uninstalled.");
+                    AppendLog("[OK] Hyperfetch has been uninstalled.");
                     _btnClose.Visible = false;
                     _btnInstall.Variant = ButtonVariant.Primary;
                     _btnInstall.BaseColor = DarkTheme.AccentPrimary;

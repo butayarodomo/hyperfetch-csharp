@@ -220,7 +220,7 @@ namespace HyperFetch
 
     public static class AppConstants
     {
-        public const string AppName = "HyperFetch";
+        public const string AppName = "Hyperfetch";
         public const string Version = "1.2.0";
         public const int DefaultPort = 10014;
         public const int DefaultConnections = 8;

@@ -262,7 +262,7 @@ namespace HyperFetch
     }
 
     /// <summary>
-    /// AB Download Manager style pill progress bar with cyan-to-purple gradient fill and 8-bit anti-aliased caps.
+    /// Pill progress bar with cyan-to-purple gradient fill and 8-bit anti-aliased caps.
     /// </summary>
     public class MeterRule : Control
     {
@@ -341,8 +341,8 @@ namespace HyperFetch
     }
 
     /// <summary>
-    /// AB Download Manager Part Info segment strip: dark rounded track with emerald green
-    /// completed/downloaded blocks and lime-amber active receiving tips.
+    /// Part Info segment strip: dark rounded track with emerald green completed/downloaded
+    /// blocks and lime-amber active receiving tips.
     /// Uses TextureBrush + FillPath for 100% anti-aliased pill corners (zero SetClip staircase aliasing).
     /// </summary>
     public class SegmentVisualizerPanel : Panel
@@ -1248,7 +1248,7 @@ namespace HyperFetch
                 }
             }
 
-            // 2. Clear header strip and paint AB Download Manager rounded pill header bar ON TOP of rows
+            // 2. Clear header strip and paint rounded pill header bar ON TOP of rows
             //    so partially scrolled rows can never bleed into the column headers.
             using (SolidBrush hdrMask = new SolidBrush(bgCol))
             {
@@ -2014,7 +2014,7 @@ namespace HyperFetch
 
             RectangleF rect = new RectangleF(1f, 1f, Math.Max(4f, this.Width - 2.5f), Math.Max(4f, this.Height - 2.5f));
 
-            // 1. Special AB Download Manager "Add URL" pill button with right-side gradient icon badge
+            // 1. "Add URL" pill button with right-side gradient icon badge
             if (HasAddUrlBadge)
             {
                 Color pillFill = _pressed
@@ -2116,7 +2116,7 @@ namespace HyperFetch
                 return;
             }
 
-            // 3. Primary Button — AB Download Manager cyan-to-purple gradient fill & luminous border
+            // 3. Primary Button — cyan-to-purple gradient fill & luminous border
             using (GraphicsPath path = DarkTheme.CreateRoundRect(rect, CornerRadius))
             {
                 if (!this.Enabled)

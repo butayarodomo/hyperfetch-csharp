@@ -510,7 +510,7 @@ namespace HyperFetch
 
         private const string GofileShareHtmlMessage =
             "URL points to a Gofile share webpage (text/html), not a direct file stream. " +
-            "Open the page in Google Chrome and click Download with the HyperFetch Chrome extension enabled.";
+            "Open the page in Google Chrome and click Download with the Hyperfetch Chrome extension enabled.";
 
         /// <summary>
         /// Detects when a URL points to a Gofile share webpage (https://gofile.io/d/...) serving
@@ -588,7 +588,7 @@ namespace HyperFetch
             throw new NotSupportedException(
                 "Gofile answered with its download page (text/html) instead of the file: the share link expired " +
                 "or the account cookie that unlocks it was rejected. Paste the https://gofile.io/d/... link again so " +
-                "HyperFetch can re-resolve it.");
+                "Hyperfetch can re-resolve it.");
         }
 
         /// <summary>
@@ -2875,7 +2875,7 @@ namespace HyperFetch
                     req.ReadWriteTimeout = 900;
                     req.ServicePoint.Expect100Continue = false;
                     req.ServicePoint.UseNagleAlgorithm = false;
-                    req.UserAgent = "HyperFetch/" + AppConstants.Version;
+                    req.UserAgent = "Hyperfetch/" + AppConstants.Version;
                     using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                     using (Stream stream = resp.GetResponseStream())
                     using (StreamReader reader = new StreamReader(stream))

@@ -48,7 +48,7 @@ namespace HyperFetch
         private const int MaxBodyBytes = 4 * 1024 * 1024;
 
         private static readonly byte[] OptionsBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
-        private static readonly byte[] PingBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"app\":\"HyperFetch\",\"ping\":true}");
+        private static readonly byte[] PingBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"app\":\"Hyperfetch\",\"ping\":true}");
         private static readonly byte[] CapturedBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"status\":\"captured\"}");
         private static readonly byte[] MissingUrlBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Missing url\"}");
         private static readonly byte[] ExcludedHostBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Excluded host (in-browser service worker/SPA)\"}");
@@ -233,7 +233,7 @@ namespace HyperFetch
                             if (method == "GET" && (path == "/api/status" || path.StartsWith("/api/status/", StringComparison.OrdinalIgnoreCase) ||
                                 path == "/api/downloads" || path.StartsWith("/api/downloads/", StringComparison.OrdinalIgnoreCase)))
                             {
-                                object statusObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "HyperFetch" };
+                                object statusObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "Hyperfetch" };
                                 WriteResponse(ns, 200, "application/json; charset=utf-8", ser.Serialize(statusObj));
                                 BridgeDiagnostics.LogThrottled("api_status", 15, "api_status_ok", rawPath);
                                 return;
@@ -321,7 +321,7 @@ namespace HyperFetch
 <head>
 <meta charset=""UTF-8"">
 <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">
-<title>HyperFetch - Dark Dashboard</title>
+<title>Hyperfetch - Dark Dashboard</title>
 <style>
   :root {
     --bg-canvas: #0d0e10;
@@ -558,18 +558,28 @@ namespace HyperFetch
     <header class=""card-bar"">
       <div class=""brand"">
         <svg class=""brand-icon"" viewBox=""0 0 64 64"" fill=""none"">
-          <circle cx=""32"" cy=""32"" r=""29"" fill=""url(#hfGrad)""/>
-          <circle cx=""32"" cy=""32"" r=""22.5"" fill=""#141721""/>
-          <path d=""M12 40 C20 35, 44 35, 52 40 A22.5 22.5 0 0 1 12 40 Z"" fill=""url(#hfGrad)""/>
-          <path d=""M27.5 14 H36.5 V27 H45 L32 42 L19 27 H27.5 Z"" fill=""#ffffff""/>
           <defs>
-            <linearGradient id=""hfGrad"" x1=""6"" y1=""6"" x2=""58"" y2=""58"" gradientUnits=""userSpaceOnUse"">
-              <stop offset=""0%"" stop-color=""#44b4ff""/>
-              <stop offset=""100%"" stop-color=""#a65cfc""/>
+            <linearGradient id=""hfBg"" x1=""8"" y1=""6"" x2=""56"" y2=""58"" gradientUnits=""userSpaceOnUse"">
+              <stop offset=""0%"" stop-color=""#191b22""/>
+              <stop offset=""100%"" stop-color=""#0f1016""/>
+            </linearGradient>
+            <linearGradient id=""hfGrad"" x1=""8"" y1=""6"" x2=""56"" y2=""58"" gradientUnits=""userSpaceOnUse"">
+              <stop offset=""0%"" stop-color=""#56a8f5""/>
+              <stop offset=""100%"" stop-color=""#a367f7""/>
+            </linearGradient>
+            <linearGradient id=""hfH"" x1=""20"" y1=""18"" x2=""44"" y2=""46"" gradientUnits=""userSpaceOnUse"">
+              <stop offset=""0%"" stop-color=""#fafbff""/>
+              <stop offset=""100%"" stop-color=""#8898fc""/>
             </linearGradient>
           </defs>
+          <polygon points=""32,5 55.5,18.5 55.5,45.5 32,59 8.5,45.5 8.5,18.5"" fill=""url(#hfBg)"" stroke=""url(#hfGrad)"" stroke-width=""3.2"" stroke-linejoin=""round""/>
+          <polygon points=""32,9.5 51.5,20.8 51.5,43.2 32,54.5 12.5,43.2 12.5,20.8"" fill=""none"" stroke=""rgba(136,152,252,0.22)"" stroke-width=""1.2"" stroke-linejoin=""round""/>
+          <rect x=""20.5"" y=""18.5"" width=""5.6"" height=""27"" rx=""2.8"" fill=""url(#hfH)""/>
+          <rect x=""37.9"" y=""18.5"" width=""5.6"" height=""27"" rx=""2.8"" fill=""url(#hfH)""/>
+          <path d=""M23.5 29.5 L32 36.2 L40.5 29.5"" fill=""none"" stroke=""url(#hfH)"" stroke-width=""4.6"" stroke-linecap=""round"" stroke-linejoin=""round""/>
+          <polygon points=""32,40.5 35.6,44.1 32,47.7 28.4,44.1"" fill=""url(#hfGrad)""/>
         </svg>
-        <span>HyperFetch Accelerator - Dashboard</span>
+        <span>Hyperfetch Accelerator - Dashboard</span>
       </div>
       <div class=""hdr-controls"">
         <div id=""hdrStats"" class=""stats-pill"">Connecting...</div>
@@ -1000,7 +1010,11 @@ poll();
             IconFactory.EnsureExtensionIcons(iconsDir);
             try
             {
-                IconFactory.WriteMultiSizeIco(Path.Combine(baseDir, "HyperFetch.ico"));
+                string legacyAbIco = Path.Combine(baseDir, "HyperFetch_ab_v2.ico");
+                if (File.Exists(legacyAbIco)) File.Delete(legacyAbIco);
+                string icoPath = Path.Combine(baseDir, "Hyperfetch.ico");
+                if (File.Exists(icoPath)) File.Delete(icoPath);
+                IconFactory.WriteMultiSizeIco(icoPath);
                 IconFactory.NotifyShellIconCacheRefresh();
             }
             catch { }
@@ -1013,7 +1027,7 @@ poll();
             string hostManifest =
                 "{\r\n" +
                 "  \"name\": \"" + NativeHostName + "\",\r\n" +
-                "  \"description\": \"HyperFetch Native Messaging Host Bridge\",\r\n" +
+                "  \"description\": \"Hyperfetch Native Messaging Host Bridge\",\r\n" +
                 "  \"path\": \"" + escapedExe + "\",\r\n" +
                 "  \"type\": \"stdio\",\r\n" +
                 "  \"allowed_origins\": [\r\n" +

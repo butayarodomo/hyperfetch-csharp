@@ -22,7 +22,7 @@ namespace HyperFetchInstaller
 
         private void InitializeUi()
         {
-            this.Text = "HyperFetch Browser Integration Setup";
+            this.Text = "Hyperfetch Browser Integration Setup";
             this.Size = new Size(660, 456);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -81,7 +81,7 @@ namespace HyperFetchInstaller
             btnLaunch.Click += (s, e) => LaunchChromeWithExtension();
             mainCard.Controls.Add(btnLaunch);
 
-            RoundedButton btnStart = CreateButton("Start HyperFetch.exe", 394, 332, 206, DarkTheme.BgElevated);
+            RoundedButton btnStart = CreateButton("Start Hyperfetch", 394, 332, 206, DarkTheme.BgElevated);
             btnStart.Click += (s, e) =>
             {
                 string exe = Path.Combine(_baseDir, "HyperFetch.exe");
@@ -199,13 +199,18 @@ namespace HyperFetchInstaller
                             "HyperFetch.exe",
                             "HyperFetchHost.exe",
                             "HyperFetch_Extension_Installer.exe",
-                            "HyperFetch.ico",
-                            IconFactory.ShortcutIconFileName
+                            "Hyperfetch.ico"
                         };
                         foreach (string rf in rootFiles)
                         {
                             string fp = Path.Combine(baseDir, rf);
                             if (File.Exists(fp)) za.CreateEntryFromFile(fp, rf, CompressionLevel.Optimal);
+                        }
+                        if (!string.IsNullOrEmpty(IconFactory.ShortcutIconFileName) &&
+                            !string.Equals(IconFactory.ShortcutIconFileName, "Hyperfetch.ico", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string scIco = Path.Combine(baseDir, IconFactory.ShortcutIconFileName);
+                            if (File.Exists(scIco)) za.CreateEntryFromFile(scIco, IconFactory.ShortcutIconFileName, CompressionLevel.Optimal);
                         }
                         string extRoot = Path.Combine(baseDir, "extension");
                         if (Directory.Exists(extRoot))
@@ -230,7 +235,11 @@ namespace HyperFetchInstaller
             }
             if (args != null && args.Length > 0 && args[0] == "--gen-icon")
             {
-                IconFactory.WriteMultiSizeIco(Path.Combine(baseDir, "HyperFetch.ico"));
+                string legacyAbIco = Path.Combine(baseDir, "HyperFetch_ab_v2.ico");
+                if (File.Exists(legacyAbIco)) File.Delete(legacyAbIco);
+                string icoPath = Path.Combine(baseDir, "Hyperfetch.ico");
+                if (File.Exists(icoPath)) File.Delete(icoPath);
+                IconFactory.WriteMultiSizeIco(icoPath);
                 IconFactory.EnsureExtensionIcons(Path.Combine(baseDir, "extension", "icons"));
                 return 0;
             }

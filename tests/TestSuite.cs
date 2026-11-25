@@ -19,7 +19,7 @@ namespace HyperFetchTests
         static int Main()
         {
             ServicePointManager.DefaultConnectionLimit = 128;
-            Console.WriteLine("=== HyperFetch verification suite ===");
+            Console.WriteLine("=== Hyperfetch verification suite ===");
 
             byte[] testData = new byte[3 * 1024 * 1024];
             new Random(42).NextBytes(testData);
@@ -131,7 +131,7 @@ namespace HyperFetchTests
             using (LocalApiServer api = new LocalApiServer(
                 suiteBridgePort,
                 p => { captured = p; },
-                () => new { ok = true, app = "HyperFetch" },
+                () => new { ok = true, app = "Hyperfetch" },
                 (id, action) => { }))
             {
                 try
@@ -194,7 +194,7 @@ namespace HyperFetchTests
                 using (WebClient wc = new WebClient())
                 {
                     string html = wc.DownloadString("http://127.0.0.1:" + suiteBridgePort + "/");
-                    if (html.IndexOf("HyperFetch Accelerator", StringComparison.Ordinal) < 0 ||
+                    if (html.IndexOf("Hyperfetch Accelerator", StringComparison.Ordinal) < 0 ||
                         html.IndexOf("#0d0e10", StringComparison.Ordinal) < 0 ||
                         html.IndexOf("data-theme=\"light\"", StringComparison.Ordinal) < 0)
                     {
@@ -436,6 +436,15 @@ namespace HyperFetchTests
                 return 1;
             }
             Console.WriteLine("[PASS] Test 29 WPAD Proxy=null, ThreadPool MinThreads>=32, and CaptureConfirmDialog immediate hide preserve DialogCenter");
+
+            // ---- Test 30: Hyperfetch branding, Option 4 Hex Core icon, Hyperfetch.ico, and zero ABDM strings ----
+            string brandErr = RunHyperfetchBrandingAndIconTest();
+            if (brandErr != null)
+            {
+                Console.WriteLine("[FAIL] Test 30 branding & icon: " + brandErr);
+                return 1;
+            }
+            Console.WriteLine("[PASS] Test 30 Hyperfetch branding, Hyperfetch.ico, Hex Core icon, /api/ping app name, and zero ABDM labels verified");
 
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
@@ -3482,6 +3491,132 @@ namespace HyperFetchTests
             sta.Start();
             sta.Join();
             if (dlgErr != null) return dlgErr;
+
+            return null;
+        }
+
+        private static string RunHyperfetchBrandingAndIconTest()
+        {
+            if (!string.Equals(AppConstants.AppName, "Hyperfetch", StringComparison.Ordinal))
+                return "AppConstants.AppName expected 'Hyperfetch', got '" + AppConstants.AppName + "'";
+            if (!string.Equals(IconFactory.ShortcutIconFileName, "Hyperfetch.ico", StringComparison.Ordinal))
+                return "IconFactory.ShortcutIconFileName expected 'Hyperfetch.ico', got '" + IconFactory.ShortcutIconFileName + "'";
+            if (!string.Equals(IconFactory.AppUserModelId, "Hyperfetch.DownloadManager.UI", StringComparison.Ordinal))
+                return "IconFactory.AppUserModelId expected 'Hyperfetch.DownloadManager.UI', got '" + IconFactory.AppUserModelId + "'";
+
+            string extIconsDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "extension", "icons"));
+            string icon128 = Path.Combine(extIconsDir, "icon128.png");
+            if (!File.Exists(icon128) || new FileInfo(icon128).Length < 100)
+                return "Missing or empty extension icon128.png at " + icon128;
+
+            using (Bitmap logo = IconFactory.RenderLogoBitmap(128, DarkTheme.BgCanvas, DarkTheme.AccentCyan))
+            {
+                if (logo.Width != 128 || logo.Height != 128)
+                    return "Hex Core logo unexpected size: " + logo.Size;
+                Color corner = logo.GetPixel(2, 2);
+                Color center = logo.GetPixel(64, 64);
+                if (corner.A != 0)
+                    return "Hex Core logo corner pixel should be transparent, got alpha=" + corner.A;
+                if (center.A == 0)
+                    return "Hex Core logo center pixel should be opaque";
+            }
+
+            // Verify /api/ping reports "app":"Hyperfetch"
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int pingPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            using (LocalApiServer api = new LocalApiServer(pingPort, p => { }, () => new { ok = true }, (id, act) => { }))
+            {
+                api.Start();
+                using (WebClient wc = new WebClient())
+                {
+                    string pingJson = wc.DownloadString("http://127.0.0.1:" + pingPort + "/api/ping");
+                    if (pingJson.IndexOf("\"app\":\"Hyperfetch\"", StringComparison.Ordinal) < 0)
+                        return "GET /api/ping did not report app=Hyperfetch: " + pingJson;
+                }
+            }
+
+            // Verify MainForm & OptionsDialog labels use Hyperfetch and contain no ABDM or HyperFetch
+            string uiErr = null;
+            Thread sta = new Thread(() =>
+            {
+                try
+                {
+                    using (MainForm form = new MainForm(null, false))
+                    {
+                        form.StartPosition = FormStartPosition.Manual;
+                        form.Location = new Point(-3500, -3500);
+                        form.ShowInTaskbar = false;
+                        form.Show();
+                        Application.DoEvents();
+
+                        if (form.Text.IndexOf("Hyperfetch", StringComparison.Ordinal) < 0 ||
+                            form.Text.IndexOf("HyperFetch", StringComparison.Ordinal) >= 0)
+                        {
+                            uiErr = "MainForm.Text branding invalid: " + form.Text;
+                            return;
+                        }
+
+                        List<Control> ctrls = new List<Control>();
+                        CollectAllControls(form, ctrls);
+                        for (int i = 0; i < ctrls.Count; i++)
+                        {
+                            if (ctrls[i] is TextBox) continue;
+                            string t = ctrls[i].Text ?? "";
+                            if (t.IndexOf("ABDM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("AB Download", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("HyperFetch", StringComparison.Ordinal) >= 0)
+                            {
+                                uiErr = "MainForm control text retained legacy branding: " + t;
+                                return;
+                            }
+                        }
+                    }
+
+                    using (OptionsDialog opt = new OptionsDialog(new AppConfig()))
+                    {
+                        opt.StartPosition = FormStartPosition.Manual;
+                        opt.Location = new Point(-3500, -3500);
+                        opt.ShowInTaskbar = false;
+                        opt.Show();
+                        Application.DoEvents();
+
+                        if (opt.Text.IndexOf("HyperFetch", StringComparison.Ordinal) >= 0 ||
+                            opt.Text.IndexOf("ABDM", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            uiErr = "OptionsDialog.Text retained legacy branding: " + opt.Text;
+                            return;
+                        }
+
+                        List<Control> octrls = new List<Control>();
+                        CollectAllControls(opt, octrls);
+                        for (int i = 0; i < octrls.Count; i++)
+                        {
+                            string t = octrls[i].Text ?? "";
+                            if (t.IndexOf("ABDM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                t.IndexOf("AB Download", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                uiErr = "OptionsDialog control text retained ABDM branding: " + t;
+                                return;
+                            }
+                            if (!(octrls[i] is TextBox) && t.IndexOf("HyperFetch", StringComparison.Ordinal) >= 0)
+                            {
+                                uiErr = "OptionsDialog control text retained legacy HyperFetch branding: " + t;
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    uiErr = ex.Message;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+            if (uiErr != null) return uiErr;
 
             return null;
         }

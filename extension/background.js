@@ -513,7 +513,7 @@ async function dispatchToHyperFetch(payload) {
   const nativeOk = await sendViaNativeHost(payload);
   if (nativeOk) return { ok: true, transport: "native" };
 
-  return { ok: false, transport: "none", error: "HyperFetch daemon unreachable. Start HyperFetch.exe and retry." };
+  return { ok: false, transport: "none", error: "Hyperfetch daemon unreachable. Start Hyperfetch and retry." };
 }
 
 async function buildCapturePayload(url, fileName, referrer, fileSize, altUrl) {
@@ -639,12 +639,12 @@ function setupContextMenus() {
     void chrome.runtime.lastError;
     chrome.contextMenus.create({
       id: "hyperfetch_download_link",
-      title: "Download with HyperFetch",
+      title: "Download with Hyperfetch",
       contexts: ["link", "video", "audio", "image"]
     }, () => { void chrome.runtime.lastError; });
     chrome.contextMenus.create({
       id: "hyperfetch_download_page",
-      title: "Send page URL to HyperFetch",
+      title: "Send page URL to Hyperfetch",
       contexts: ["page"]
     }, () => { void chrome.runtime.lastError; });
   });
@@ -682,7 +682,7 @@ async function handleGofileShareDispatch(targetUrl, tabId, tabUrl, referer) {
   if (gofileRes && gofileRes.reason === "multiple_files") {
     return { ok: false, error: "Multiple files on this Gofile page. Click the Download button next to the file you want." };
   }
-  return { ok: false, error: "HyperFetch daemon unreachable and the Gofile page click failed. Start HyperFetch, then retry." };
+  return { ok: false, error: "Hyperfetch daemon unreachable and the Gofile page click failed. Start Hyperfetch, then retry." };
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

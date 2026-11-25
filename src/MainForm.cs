@@ -142,7 +142,7 @@ namespace HyperFetch
 
         private void InitializeUi()
         {
-            this.Text = "HyperFetch";
+            this.Text = "Hyperfetch";
             this.Size = new Size(1180, 700);
             this.MinimumSize = new Size(1020, 560);
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -177,7 +177,7 @@ namespace HyperFetch
             topMenuBar.Controls.Add(_picBrand);
 
             BufferedLabel lblBrand = new BufferedLabel();
-            lblBrand.Text = "HyperFetch";
+            lblBrand.Text = "Hyperfetch";
             lblBrand.Location = new Point(46, 13);
             lblBrand.Size = new Size(160, 24);
             lblBrand.Font = DarkTheme.Display(11.5F, FontStyle.Bold);
@@ -416,7 +416,7 @@ namespace HyperFetch
                 }
             };
 
-            // 3b. Bottom Status Bar (AB Download Manager footer bar with segment strip & speed counter)
+            // 3b. Bottom Status Bar (footer bar with segment strip & speed counter)
             BufferedPanel footer = new BufferedPanel();
             footer.Size = new Size(940, 36);
             footer.Dock = DockStyle.Bottom;
@@ -661,7 +661,7 @@ namespace HyperFetch
             _trayMenu = new ContextMenuStrip();
             IntPtr forceHandle = _trayMenu.Handle;
 
-            _trayMenu.Items.Add("Open HyperFetch", null, (s, e) => RestoreFromTray());
+            _trayMenu.Items.Add("Open Hyperfetch", null, (s, e) => RestoreFromTray());
             _trayMenu.Items.Add("Add URL Download...", null, (s, e) =>
             {
                 RestoreFromTray();
@@ -684,11 +684,11 @@ namespace HyperFetch
             });
 
             _trayMenu.Items.Add(new ToolStripSeparator());
-            _trayMenu.Items.Add("Exit HyperFetch", null, (s, e) => ExitApplication());
+            _trayMenu.Items.Add("Exit Hyperfetch", null, (s, e) => ExitApplication());
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = IconFactory.CreateSizedAppIcon(Math.Max(16, SystemInformation.SmallIconSize.Width), false);
-            _trayIcon.Text = ClampTrayText("HyperFetch - Ready (port " + _config.ServerPort + ")");
+            _trayIcon.Text = ClampTrayText("Hyperfetch - Ready (port " + _config.ServerPort + ")");
             _trayIcon.ContextMenuStrip = _trayMenu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += (s, e) => RestoreFromTray();
@@ -696,7 +696,7 @@ namespace HyperFetch
 
         private static string ClampTrayText(string text)
         {
-            if (string.IsNullOrEmpty(text)) return "HyperFetch";
+            if (string.IsNullOrEmpty(text)) return "Hyperfetch";
             return text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
@@ -768,7 +768,7 @@ namespace HyperFetch
                         return new
                         {
                             ok = true,
-                            app = "HyperFetch",
+                            app = "Hyperfetch",
                             version = AppConstants.Version,
                             port = _config.ServerPort,
                             activeDownloads = _runners.Count,
@@ -1587,8 +1587,8 @@ namespace HyperFetch
             if (_trayIcon != null)
             {
                 string tip = activeCount > 0
-                    ? string.Format("HyperFetch: {0} active ({1})", activeCount, FormatUtils.FormatSpeed(totalSpeed))
-                    : "HyperFetch - Ready (port " + _config.ServerPort + ")";
+                    ? string.Format("Hyperfetch: {0} active ({1})", activeCount, FormatUtils.FormatSpeed(totalSpeed))
+                    : "Hyperfetch - Ready (port " + _config.ServerPort + ")";
                 string clamped = ClampTrayText(tip);
                 if (_trayIcon.Text != clamped) _trayIcon.Text = clamped;
             }

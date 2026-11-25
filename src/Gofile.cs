@@ -761,7 +761,7 @@ namespace HyperFetch
                 }
 
                 if (status == "error-passwordRequired")
-                    throw new GofileException(status, "That Gofile share is password protected; HyperFetch cannot open it yet.");
+                    throw new GofileException(status, "That Gofile share is password protected; Hyperfetch cannot open it yet.");
 
                 if (status == "error-notFound")
                     throw new GofileException(status, "Gofile says that share no longer exists (expired or deleted).");

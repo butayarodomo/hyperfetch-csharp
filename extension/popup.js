@@ -106,7 +106,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } else {
       statusDot.classList.add("offline");
-      statusText.textContent = res ? "HyperFetch closed" : "no response";
+      statusText.textContent = res ? "Hyperfetch closed" : "no response";
       if (diagEl) {
         const parts = [];
         if (swError) parts.push(`SW: ${swError}`);
@@ -159,7 +159,7 @@ document.addEventListener("DOMContentLoaded", () => {
             msg.textContent = "Queued via " + res.transport + ".";
             txtUrl.value = "";
           } else {
-            msg.textContent = (res && res.error) ? res.error : "Failed. Start HyperFetch.exe and try again.";
+            msg.textContent = (res && res.error) ? res.error : "Failed. Start Hyperfetch and try again.";
           }
         }
       );

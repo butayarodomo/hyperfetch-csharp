@@ -44,7 +44,7 @@ namespace HyperFetch
             card.StrokeColor = DarkTheme.BorderSubtle;
             this.Controls.Add(card);
 
-            // Row 1: Full-width URL box + Paste button (AB Download Manager layout)
+            // Row 1: Full-width URL box + Paste button
             TextBox txtUrl;
             RoundedCardPanel boxUrl = DarkTheme.CreateRoundedTextBox(18, 18, 496, 36, false, out txtUrl);
             txtUrl.HandleCreated += (s, e) =>
@@ -241,7 +241,7 @@ namespace HyperFetch
             NewSpeedLimitKbps = config.SpeedLimitKbps;
             NewThemeMode = config.ThemeMode;
 
-            this.Text = "Settings - HyperFetch";
+            this.Text = "Settings - Hyperfetch";
             this.Size = new Size(620, 600);
             this.StartPosition = FormStartPosition.CenterParent;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -349,7 +349,7 @@ namespace HyperFetch
 
             CheckBox chkAskCapture = new CheckBox
             {
-                Text = "Confirm before starting browser download captures (ABDM popup)",
+                Text = "Confirm before starting browser download captures",
                 Checked = config.AskBeforeCapture,
                 Location = new Point(158, 352),
                 Size = new Size(418, 24),
@@ -458,7 +458,7 @@ namespace HyperFetch
         {
             SelectedSpeedLimitKbps = currentKbps;
 
-            this.Text = "Custom Speed Limit - HyperFetch";
+            this.Text = "Custom Speed Limit - Hyperfetch";
             this.Size = new Size(446, 266);
             this.StartPosition = FormStartPosition.CenterParent;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -638,7 +638,7 @@ namespace HyperFetch
 
         public ExtensionGuideDialog(Func<string> onRegisterHost)
         {
-            this.Text = "Install Google Chrome Extension - HyperFetch";
+            this.Text = "Install Google Chrome Extension - Hyperfetch";
             this.Size = new Size(640, 520);
             this.StartPosition = FormStartPosition.CenterParent;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -787,7 +787,7 @@ namespace HyperFetch
                     "2. Turn ON \"Developer mode\" at the top-right corner of the Extensions page.\r\n" +
                     "3. Click \"Load unpacked\" and select the Extension Folder path shown above.\r\n" +
                     "4. Click \"Register Browser Host\" below so native messaging & port 10014 stay linked.\r\n" +
-                    "5. Pin HyperFetch in Chrome's toolbar. Captured file downloads pop up automatically."
+                    "5. Pin Hyperfetch in Chrome's toolbar. Captured file downloads pop up automatically."
             };
 
             BufferedLabel lblFeedback = new BufferedLabel
@@ -939,7 +939,7 @@ namespace HyperFetch
             SelectedConnections = Math.Max(1, Math.Min(32, defaultConnections));
             SaveDirectory = subDir;
 
-            this.Text = "New Download - HyperFetch";
+            this.Text = "New Download - Hyperfetch";
             this.Size = new Size(592, 366);
             this.StartPosition = FormStartPosition.Manual;
             Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;

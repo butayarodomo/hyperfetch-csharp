@@ -11,8 +11,8 @@ namespace HyperFetch
 {
     public static class IconFactory
     {
-        public const string AppUserModelId = "HyperFetch.ABDownloadManager.UI.v2";
-        public const string ShortcutIconFileName = "HyperFetch_ab_v2.ico";
+        public const string AppUserModelId = "Hyperfetch.DownloadManager.UI";
+        public const string ShortcutIconFileName = "Hyperfetch.ico";
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
@@ -229,6 +229,19 @@ namespace HyperFetch
             return path;
         }
 
+        private static PointF[] BuildHexVertices(float cx, float cy, float radius)
+        {
+            PointF[] pts = new PointF[6];
+            for (int i = 0; i < 6; i++)
+            {
+                double ang = (60.0 * i - 90.0) * Math.PI / 180.0;
+                pts[i] = new PointF(
+                    cx + (float)(Math.Cos(ang) * radius),
+                    cy + (float)(Math.Sin(ang) * radius));
+            }
+            return pts;
+        }
+
         private static Bitmap RenderMasterLogo256(bool activeAccent)
         {
             const int S = 256;
@@ -241,106 +254,97 @@ namespace HyperFetch
                 g.CompositingQuality = CompositingQuality.HighQuality;
                 g.Clear(Color.Transparent);
 
-                float pad = 10f;
-                float side = S - pad * 2f; // 236
-                RectangleF outerCircle = new RectangleF(pad, pad, side, side);
+                float cx = S * 0.5f;
+                float cy = S * 0.5f;
 
-                Color cCyan = Color.FromArgb(68, 180, 255);
-                Color cPurple = activeAccent ? Color.FromArgb(132, 94, 255) : Color.FromArgb(166, 92, 252);
-                Color cDeep = Color.FromArgb(20, 23, 33);
+                // 1. Rounded hexagon badge matching DarkTheme surface/canvas palette
+                PointF[] outerHexPts = BuildHexVertices(cx, cy, 114f);
+                float[] outerFillets = new float[] { 20f, 20f, 20f, 20f, 20f, 20f };
+                PointF[] innerHexPts = BuildHexVertices(cx, cy, 98f);
+                float[] innerFillets = new float[] { 16f, 16f, 16f, 16f, 16f, 16f };
 
-                // 1. Outer gradient disc (pure FillEllipse -> 8-bit anti-aliased edge)
-                using (LinearGradientBrush outerGrad = new LinearGradientBrush(
-                    new PointF(pad, pad),
-                    new PointF(pad + side, pad + side),
+                Color cFillTop = Color.FromArgb(25, 27, 34);     // DarkTheme.BgSurface (#191B22)
+                Color cFillBottom = Color.FromArgb(15, 16, 22);  // Deep canvas (#0F1016)
+                Color cCyan = DarkTheme.AccentCyan;              // #56A8F5
+                Color cPurple = DarkTheme.AccentPurple;          // #A367F7
+                Color cInnerRing = Color.FromArgb(55, 136, 152, 252);
+
+                using (GraphicsPath outerHex = CreateFilletedPolygon(outerHexPts, outerFillets))
+                using (LinearGradientBrush hexFill = new LinearGradientBrush(
+                    new PointF(14f, 14f),
+                    new PointF(242f, 242f),
+                    cFillTop,
+                    cFillBottom))
+                using (LinearGradientBrush borderGrad = new LinearGradientBrush(
+                    new PointF(14f, 14f),
+                    new PointF(242f, 242f),
                     cCyan,
                     cPurple))
+                using (Pen borderPen = new Pen(borderGrad, 8.5f))
                 {
-                    g.FillEllipse(outerGrad, outerCircle);
+                    borderPen.LineJoin = LineJoin.Round;
+                    g.FillPath(hexFill, outerHex);
+                    g.DrawPath(borderPen, outerHex);
                 }
 
-                // 2. Inner dark disc
-                float ringWidth = 24f;
-                RectangleF innerCircle = new RectangleF(
-                    pad + ringWidth,
-                    pad + ringWidth,
-                    side - ringWidth * 2f,
-                    side - ringWidth * 2f);
-                using (SolidBrush darkBrush = new SolidBrush(cDeep))
+                using (GraphicsPath innerHex = CreateFilletedPolygon(innerHexPts, innerFillets))
+                using (Pen innerPen = new Pen(cInnerRing, 2.2f))
                 {
-                    g.FillEllipse(darkBrush, innerCircle);
+                    innerPen.LineJoin = LineJoin.Round;
+                    g.DrawPath(innerPen, innerHex);
                 }
 
-                // 3. Bottom glowing gradient wave/cradle built with a smooth closed GraphicsPath
-                // (No g.SetClip(GraphicsPath) used -> zero 1-bit staircase aliasing!)
-                using (GraphicsPath wavePath = new GraphicsPath())
+                // 2. Stylized "H" monogram (two rounded vertical pillars + V-angled center crossbar)
+                Color cInkTop = DarkTheme.AccentInk;                // #FAFBFF
+                Color cInkBottom = Color.FromArgb(136, 152, 252);   // #8898FC
+
+                using (LinearGradientBrush hBrush = new LinearGradientBrush(
+                    new PointF(cx, 62f),
+                    new PointF(cx, 192f),
+                    cInkTop,
+                    cInkBottom))
                 {
-                    // Arc along the bottom of innerCircle from 16 deg to 164 deg
-                    wavePath.AddArc(innerCircle, 16f, 148f);
-
-                    float r = innerCircle.Width * 0.5f;
-                    float cx = innerCircle.X + r;
-                    float cy = innerCircle.Y + r;
-                    double radLeft = 164.0 * Math.PI / 180.0;
-                    double radRight = 16.0 * Math.PI / 180.0;
-                    PointF ptLeft = new PointF(cx + (float)(Math.Cos(radLeft) * r), cy + (float)(Math.Sin(radLeft) * r));
-                    PointF ptRight = new PointF(cx + (float)(Math.Cos(radRight) * r), cy + (float)(Math.Sin(radRight) * r));
-
-                    // Smooth S-curve / cradle across the lower third
-                    PointF ctrl1 = new PointF(cx - r * 0.35f, cy + r * 0.14f);
-                    PointF ctrl2 = new PointF(cx + r * 0.35f, cy + r * 0.14f);
-                    wavePath.AddBezier(ptLeft, ctrl1, ctrl2, ptRight);
-                    wavePath.CloseFigure();
-
-                    using (LinearGradientBrush waveGrad = new LinearGradientBrush(
-                        new PointF(innerCircle.Left, innerCircle.Top),
-                        new PointF(innerCircle.Right, innerCircle.Bottom),
-                        cCyan,
-                        cPurple))
+                    using (GraphicsPath leftPillar = DarkTheme.CreateRoundRect(new RectangleF(76f, 64f, 26f, 126f), 10f))
+                    using (GraphicsPath rightPillar = DarkTheme.CreateRoundRect(new RectangleF(154f, 64f, 26f, 126f), 10f))
                     {
-                        g.FillPath(waveGrad, wavePath);
+                        g.FillPath(hBrush, leftPillar);
+                        g.FillPath(hBrush, rightPillar);
+                    }
+
+                    PointF[] vBridgePts = new PointF[]
+                    {
+                        new PointF(94f, 102f),
+                        new PointF(128f, 126f),
+                        new PointF(162f, 102f),
+                        new PointF(162f, 126f),
+                        new PointF(128f, 150f),
+                        new PointF(94f, 126f)
+                    };
+                    float[] vBridgeFillets = new float[] { 3f, 5f, 3f, 3f, 6f, 3f };
+                    using (GraphicsPath bridgePath = CreateFilletedPolygon(vBridgePts, vBridgeFillets))
+                    {
+                        g.FillPath(hBrush, bridgePath);
                     }
                 }
 
-                // 4. Crisp white download arrow in the center
-                float acx = S * 0.5f;
-                float shaftHalf = S * 0.082f;
-                float wingHalf = S * 0.245f;
-                float topY = S * 0.205f;
-                float armpitY = S * 0.435f;
-                float wingTopY = S * 0.415f;
-                float tipY = S * 0.665f;
-
-                PointF[] arrowPts = new PointF[]
+                // 3. Crisp pulse diamond below the V-bridge vertex
+                PointF[] diamondPts = new PointF[]
                 {
-                    new PointF(acx - shaftHalf, topY),
-                    new PointF(acx + shaftHalf, topY),
-                    new PointF(acx + shaftHalf, armpitY),
-                    new PointF(acx + wingHalf, wingTopY),
-                    new PointF(acx, tipY),
-                    new PointF(acx - wingHalf, wingTopY),
-                    new PointF(acx - shaftHalf, armpitY)
+                    new PointF(cx, 161f),
+                    new PointF(cx + 13f, 176f),
+                    new PointF(cx, 191f),
+                    new PointF(cx - 13f, 176f)
                 };
-
-                float[] arrowRadii = new float[]
+                float[] diamondFillets = new float[] { 3.5f, 3.5f, 3.5f, 3.5f };
+                Color cPulseEnd = activeAccent ? DarkTheme.AccentPurple : DarkTheme.AccentPrimary;
+                using (GraphicsPath diamondPath = CreateFilletedPolygon(diamondPts, diamondFillets))
+                using (LinearGradientBrush pulseBrush = new LinearGradientBrush(
+                    new PointF(cx - 13f, 161f),
+                    new PointF(cx + 13f, 191f),
+                    cCyan,
+                    cPulseEnd))
                 {
-                    S * 0.042f,
-                    S * 0.042f,
-                    S * 0.022f,
-                    S * 0.048f,
-                    S * 0.055f,
-                    S * 0.048f,
-                    S * 0.022f
-                };
-
-                using (GraphicsPath arrowPath = CreateFilletedPolygon(arrowPts, arrowRadii))
-                using (LinearGradientBrush arrowBrush = new LinearGradientBrush(
-                    new PointF(acx, topY),
-                    new PointF(acx, tipY),
-                    Color.FromArgb(255, 255, 255),
-                    Color.FromArgb(232, 240, 255)))
-                {
-                    g.FillPath(arrowBrush, arrowPath);
+                    g.FillPath(pulseBrush, diamondPath);
                 }
             }
             return bmp;
@@ -390,8 +394,8 @@ namespace HyperFetch
         }
 
         /// <summary>
-        /// Renders the AB Download Manager-inspired cyan-to-purple gradient emblem using
-        /// progressive multi-step downsampling from a 256x256 master canvas for zero pixelation.
+        /// Renders the Hyperfetch Hex Core emblem using progressive multi-step downsampling
+        /// from a 256x256 master canvas for crisp edges at any DPI.
         /// </summary>
         public static Bitmap RenderLogoBitmap(int size, Color bgColor, Color boltColor)
         {
@@ -404,7 +408,7 @@ namespace HyperFetch
         }
 
         /// <summary>
-        /// Draws crisp 4x-supersampled vector UI icons matching AB Download Manager's toolbar, sidebar, and table icons.
+        /// Draws crisp 4x-supersampled vector UI icons for the toolbar, sidebar, and download table.
         /// </summary>
         public static void DrawVectorIcon(Graphics g, string icon, RectangleF rect, Color color)
         {

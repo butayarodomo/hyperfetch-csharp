@@ -10,12 +10,12 @@ echo [1/7] Compiling HyperFetch_Extension_Installer.exe (bootstrap icon generato
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu %REFS% /out:HyperFetch_Extension_Installer.exe src_installer\ExtensionInstallerProgram.cs %SHARED_UI_SRC%
 if errorlevel 1 goto :fail
 
-echo [2/7] Generating multi-size HyperFetch.ico and extension icons ...
+echo [2/7] Generating multi-size Hyperfetch.ico and extension icons ...
 HyperFetch_Extension_Installer.exe --gen-icon
 if errorlevel 1 goto :fail
 
 set ICON_FLAG=
-if exist HyperFetch.ico set ICON_FLAG=/win32icon:HyperFetch.ico
+if exist Hyperfetch.ico set ICON_FLAG=/win32icon:Hyperfetch.ico
 
 echo [3/7] Compiling HyperFetch.exe and HyperFetch_Extension_Installer.exe with rounded icon ...
 "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu %ICON_FLAG% %REFS% /out:HyperFetch.exe src\*.cs
@@ -42,13 +42,13 @@ echo [7/7] Compiling verification suite tests\TestSuite.exe ...
 if errorlevel 1 goto :fail
 
 if /i not "%~1"=="--keep-intermediate" (
-    for %%F in (HyperFetch.exe HyperFetchHost.exe HyperFetch_Extension_Installer.exe HyperFetch.ico HyperFetch_ab_v2.ico HyperFetchExt.zip HyperFetchHost.json config.json downloads.json) do (
+    for %%F in (HyperFetch.exe HyperFetchHost.exe HyperFetch_Extension_Installer.exe Hyperfetch.ico HyperFetchExt.zip HyperFetchHost.json config.json downloads.json) do (
         if exist "%%F" del /q "%%F"
     )
 )
 
 echo.
-echo [OK] HyperFetch build complete (HyperFetch_Setup.exe + tests\TestSuite.exe).
+echo [OK] Hyperfetch build complete (HyperFetch_Setup.exe + tests\TestSuite.exe).
 exit /b 0
 
 :fail

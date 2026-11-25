@@ -13,8 +13,8 @@ namespace HyperFetch
         public static bool IsLightMode { get; private set; }
 
         // ---------------------------------------------------------------------------------
-        // Palette: AB Download Manager inspired dark slate & clean light mode with
-        // signature cyan-to-purple gradient accent, warm amber pause state, and green active/done.
+        // Palette: Hyperfetch dark slate & clean light mode with cyan-to-purple gradient
+        // accents, warm amber pause state, and green active/done indicators.
         // ---------------------------------------------------------------------------------
         public static Color BgCanvas { get { return IsLightMode ? Color.FromArgb(234, 234, 237) : Color.FromArgb(19, 20, 26); } }
         public static Color BgSurface { get { return IsLightMode ? Color.FromArgb(243, 243, 246) : Color.FromArgb(25, 27, 34); } }
@@ -29,7 +29,7 @@ namespace HyperFetch
         public static Color TextSecondary { get { return IsLightMode ? Color.FromArgb(78, 82, 94) : Color.FromArgb(176, 182, 196); } }
         public static Color TextMuted { get { return IsLightMode ? Color.FromArgb(120, 125, 138) : Color.FromArgb(118, 124, 140); } }
 
-        // AB Download Manager cyan-to-purple gradient endpoints & status accents
+        // Hyperfetch cyan-to-purple gradient endpoints & status accents
         public static readonly Color AccentCyan = Color.FromArgb(86, 168, 245);     // #56A8F5
         public static readonly Color AccentPurple = Color.FromArgb(163, 103, 247);  // #A367F7
         public static readonly Color AccentPrimary = Color.FromArgb(124, 114, 246); // #7C72F6
