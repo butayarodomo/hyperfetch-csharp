@@ -1,0 +1,611 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace HyperFetch
+{
+    public static class DarkTheme
+    {
+        public static bool IsLightMode { get; private set; }
+
+        // ---------------------------------------------------------------------------------
+        // Palette: AB Download Manager inspired dark slate & clean light mode with
+        // signature cyan-to-purple gradient accent, warm amber pause state, and green active/done.
+        // ---------------------------------------------------------------------------------
+        public static Color BgCanvas { get { return IsLightMode ? Color.FromArgb(234, 234, 237) : Color.FromArgb(19, 20, 26); } }
+        public static Color BgSurface { get { return IsLightMode ? Color.FromArgb(243, 243, 246) : Color.FromArgb(25, 27, 34); } }
+        public static Color BgHeader { get { return IsLightMode ? Color.FromArgb(223, 223, 228) : Color.FromArgb(33, 35, 44); } }
+        public static Color BgElevated { get { return IsLightMode ? Color.FromArgb(216, 217, 223) : Color.FromArgb(38, 41, 52); } }
+        public static Color BgSelected { get { return IsLightMode ? Color.FromArgb(208, 210, 222) : Color.FromArgb(44, 48, 62); } }
+        public static Color BgRowAlt { get { return IsLightMode ? Color.FromArgb(238, 238, 242) : Color.FromArgb(22, 24, 31); } }
+        public static Color BorderSubtle { get { return IsLightMode ? Color.FromArgb(204, 205, 212) : Color.FromArgb(46, 50, 62); } }
+        public static Color BorderStrong { get { return IsLightMode ? Color.FromArgb(176, 178, 188) : Color.FromArgb(68, 74, 92); } }
+
+        public static Color TextPrimary { get { return IsLightMode ? Color.FromArgb(28, 30, 36) : Color.FromArgb(238, 240, 246); } }
+        public static Color TextSecondary { get { return IsLightMode ? Color.FromArgb(78, 82, 94) : Color.FromArgb(176, 182, 196); } }
+        public static Color TextMuted { get { return IsLightMode ? Color.FromArgb(120, 125, 138) : Color.FromArgb(118, 124, 140); } }
+
+        // AB Download Manager cyan-to-purple gradient endpoints & status accents
+        public static readonly Color AccentCyan = Color.FromArgb(86, 168, 245);     // #56A8F5
+        public static readonly Color AccentPurple = Color.FromArgb(163, 103, 247);  // #A367F7
+        public static readonly Color AccentPrimary = Color.FromArgb(124, 114, 246); // #7C72F6
+        public static readonly Color AccentActive = Color.FromArgb(96, 158, 246);   // #609EF6
+        public static readonly Color AccentPaused = Color.FromArgb(245, 158, 11);   // #F59E0B amber pause bar
+        public static readonly Color AccentWarn = Color.FromArgb(245, 158, 11);     // #F59E0B
+        public static readonly Color AccentDanger = Color.FromArgb(239, 83, 80);    // #EF5350
+        public static readonly Color AccentSuccess = Color.FromArgb(52, 199, 89);   // #34C759 green
+        public static readonly Color AccentInk = Color.FromArgb(250, 251, 255);     // white text on purple/cyan
+
+        public static Color GetCategoryAccentColor(string category)
+        {
+            if (string.Equals(category, "Programs", StringComparison.OrdinalIgnoreCase))
+                return Color.FromArgb(104, 168, 255);
+            if (string.Equals(category, "Music", StringComparison.OrdinalIgnoreCase))
+                return Color.FromArgb(242, 139, 107);
+            if (string.Equals(category, "Video", StringComparison.OrdinalIgnoreCase))
+                return Color.FromArgb(228, 107, 242);
+            if (string.Equals(category, "Documents", StringComparison.OrdinalIgnoreCase))
+                return Color.FromArgb(92, 214, 184);
+            if (string.Equals(category, "Compressed", StringComparison.OrdinalIgnoreCase))
+                return Color.FromArgb(245, 183, 79);
+            if (string.Equals(category, "Unfinished", StringComparison.OrdinalIgnoreCase))
+                return AccentWarn;
+            if (string.Equals(category, "Finished", StringComparison.OrdinalIgnoreCase))
+                return AccentSuccess;
+            if (string.Equals(category, "All Downloads", StringComparison.OrdinalIgnoreCase))
+                return AccentCyan;
+            return Color.FromArgb(141, 162, 200);
+        }
+
+        public static string GetCategoryShortSubtitle(string category)
+        {
+            if (string.Equals(category, "Programs", StringComparison.OrdinalIgnoreCase)) return "Apps";
+            if (string.Equals(category, "Music", StringComparison.OrdinalIgnoreCase)) return "Music";
+            if (string.Equals(category, "Video", StringComparison.OrdinalIgnoreCase)) return "Video";
+            if (string.Equals(category, "Documents", StringComparison.OrdinalIgnoreCase)) return "Document";
+            if (string.Equals(category, "Compressed", StringComparison.OrdinalIgnoreCase)) return "Compressed";
+            return "Other";
+        }
+
+        public static Color GetLatencyColor(int latencyMs)
+        {
+            if (latencyMs <= 80) return AccentSuccess;
+            if (latencyMs <= 200) return AccentWarn;
+            return AccentDanger;
+        }
+
+        public static Color AccentOnSurface
+        {
+            get { return IsLightMode ? Color.FromArgb(94, 78, 214) : Color.FromArgb(136, 152, 252); }
+        }
+
+        public static Color AccentSoft
+        {
+            get { return IsLightMode ? Color.FromArgb(222, 220, 248) : Color.FromArgb(42, 40, 74); }
+        }
+
+        public static Color HoverWash
+        {
+            get { return IsLightMode ? Color.FromArgb(226, 227, 234) : Color.FromArgb(34, 37, 47); }
+        }
+
+        // ---------------------------------------------------------------------------------
+        // Typography. Segoe UI Variable (Win11) with Segoe UI as the fallback; numbers use a
+        // tabular mono so columns line up. Cached paint fonts avoid per-frame GDI churn.
+        // ---------------------------------------------------------------------------------
+        private static readonly string _uiFamily = PickFamily(new string[] { "Segoe UI Variable Text", "Segoe UI" });
+        private static readonly string _displayFamily = PickFamily(new string[] { "Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI" });
+        private static readonly string _monoFamily = PickFamily(new string[] { "Cascadia Mono", "Consolas", "Courier New" });
+
+        public static string UiFamily { get { return _uiFamily; } }
+        public static string DisplayFamily { get { return _displayFamily; } }
+        public static string MonoFamily { get { return _monoFamily; } }
+
+        public static readonly Font PaintFontHeader = new Font(_uiFamily, 8.5F, FontStyle.Regular);
+        public static readonly Font PaintFontRow = new Font(_uiFamily, 9.25F, FontStyle.Regular);
+        public static readonly Font PaintFontRowStrong = new Font(_displayFamily, 9.25F, FontStyle.Bold);
+        public static readonly Font PaintFontSub = new Font(_uiFamily, 7.75F, FontStyle.Regular);
+        public static readonly Font PaintFontMetric = new Font(_uiFamily, 9F, FontStyle.Regular);
+        public static readonly Font PaintFontMetricSmall = new Font(_uiFamily, 8.25F, FontStyle.Regular);
+        public static readonly Font PaintFontCaption = new Font(_uiFamily, 8F, FontStyle.Regular);
+
+        private static readonly object _fontCacheLock = new object();
+        private static readonly Dictionary<string, Font> _fontCache = new Dictionary<string, Font>(StringComparer.Ordinal);
+
+        private static Font GetCachedFont(string family, float size, FontStyle style)
+        {
+            string key = string.Concat(
+                family,
+                "|",
+                size.ToString("R", CultureInfo.InvariantCulture),
+                "|",
+                ((int)style).ToString(CultureInfo.InvariantCulture));
+            lock (_fontCacheLock)
+            {
+                Font f;
+                if (!_fontCache.TryGetValue(key, out f))
+                {
+                    f = new Font(family, size, style);
+                    _fontCache[key] = f;
+                }
+                return f;
+            }
+        }
+
+        public static Font Ui(float size, FontStyle style)
+        {
+            return GetCachedFont(_uiFamily, size, style);
+        }
+
+        public static Font Display(float size, FontStyle style)
+        {
+            return GetCachedFont(_displayFamily, size, style);
+        }
+
+        public static Font Mono(float size, FontStyle style)
+        {
+            return GetCachedFont(_monoFamily, size, style);
+        }
+
+        /// <summary>
+        /// Takes a thread-safe defensive snapshot of an item's Segments list while worker
+        /// threads may be adding or rebuilding segments concurrently.
+        /// </summary>
+        public static List<SegmentState> SnapshotSegments(DownloadItem item)
+        {
+            List<SegmentState> result = new List<SegmentState>();
+            if (item == null) return result;
+            List<SegmentState> src = item.Segments;
+            if (src == null) return result;
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                src = item.Segments;
+                if (src == null) return result;
+                result.Clear();
+                try
+                {
+                    int count = src.Count;
+                    if (result.Capacity < count) result.Capacity = count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        SegmentState seg = src[i];
+                        if (seg != null) result.Add(seg);
+                    }
+                    return result;
+                }
+                catch (ArgumentOutOfRangeException) { }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
+            }
+            return result;
+        }
+
+        private static string PickFamily(string[] candidates)
+        {
+            try
+            {
+                using (System.Drawing.Text.InstalledFontCollection installed = new System.Drawing.Text.InstalledFontCollection())
+                {
+                    foreach (string candidate in candidates)
+                    {
+                        foreach (FontFamily family in installed.Families)
+                        {
+                            if (string.Equals(family.Name, candidate, StringComparison.OrdinalIgnoreCase))
+                                return family.Name;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return candidates[candidates.Length - 1];
+        }
+
+        public static void SetTheme(string mode)
+        {
+            IsLightMode = !string.IsNullOrEmpty(mode) &&
+                (mode.Equals("Light", StringComparison.OrdinalIgnoreCase) ||
+                 mode.Equals("White", StringComparison.OrdinalIgnoreCase));
+        }
+
+        public static Color GetStatusAccentColor(string status)
+        {
+            if (string.IsNullOrEmpty(status)) return TextPrimary;
+            if (status.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return AccentSuccess;
+            if (status.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
+            if (status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return AccentPaused;
+            if (status.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return AccentDanger;
+            return TextPrimary;
+        }
+
+        public static void SetControlText(Control ctrl, string text)
+        {
+            if (ctrl == null) return;
+            string safe = text ?? "";
+            if (ctrl.Text != safe) ctrl.Text = safe;
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("uxtheme.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+        public static GraphicsPath CreateRoundRect(RectangleF rect, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = Math.Min(rect.Width, Math.Min(rect.Height, radius * 2f));
+            if (d <= 0.5f)
+            {
+                path.AddRectangle(rect);
+                return path;
+            }
+            path.AddArc(rect.X, rect.Y, d, d, 180f, 90f);
+            path.AddArc(rect.Right - d, rect.Y, d, d, 270f, 90f);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0f, 90f);
+            path.AddArc(rect.X, rect.Bottom - d, d, d, 90f, 90f);
+            path.CloseFigure();
+            return path;
+        }
+
+        public static LinearGradientBrush CreateAccentGradientBrush(RectangleF rect)
+        {
+            RectangleF safe = new RectangleF(rect.X, rect.Y, Math.Max(2f, rect.Width), Math.Max(2f, rect.Height));
+            return new LinearGradientBrush(
+                new PointF(safe.Left, safe.Top),
+                new PointF(safe.Right, safe.Top),
+                AccentCyan,
+                AccentPurple);
+        }
+
+        public static Color Brighten(Color c, float amount)
+        {
+            int r = Math.Min(255, (int)(c.R + (255 - c.R) * amount));
+            int g = Math.Min(255, (int)(c.G + (255 - c.G) * amount));
+            int b = Math.Min(255, (int)(c.B + (255 - c.B) * amount));
+            return Color.FromArgb(c.A, r, g, b);
+        }
+
+        public static Color Darken(Color c, float amount)
+        {
+            int r = Math.Max(0, (int)(c.R * (1f - amount)));
+            int g = Math.Max(0, (int)(c.G * (1f - amount)));
+            int b = Math.Max(0, (int)(c.B * (1f - amount)));
+            return Color.FromArgb(c.A, r, g, b);
+        }
+
+        public static RoundedButton CreateRoundedActionButton(string text, int x, int y, int width, int height, Color bg, Font font)
+        {
+            RoundedButton btn = new RoundedButton();
+            btn.Text = text;
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(width, height);
+            btn.CornerRadius = Math.Min(18, height / 2);
+
+            if (bg == AccentPrimary || bg == AccentActive)
+            {
+                btn.Variant = ButtonVariant.Primary;
+                btn.BaseColor = AccentPrimary;
+                btn.HoverColor = Brighten(AccentPrimary, 0.12f);
+                btn.ForeColor = AccentInk;
+            }
+            else if (bg == AccentDanger)
+            {
+                btn.Variant = ButtonVariant.Danger;
+                btn.BaseColor = Color.Transparent;
+                btn.HoverColor = IsLightMode ? Color.FromArgb(250, 232, 232) : Color.FromArgb(52, 28, 32);
+                btn.ForeColor = AccentDanger;
+            }
+            else
+            {
+                btn.Variant = ButtonVariant.Ghost;
+                btn.BaseColor = BgHeader;
+                btn.HoverColor = HoverWash;
+                btn.ForeColor = TextPrimary;
+            }
+
+            btn.Font = font ?? DarkTheme.Ui(9F, FontStyle.Regular);
+            return btn;
+        }
+
+        public static RoundedCardPanel CreateRoundedInputContainer(Control innerControl, int x, int y, int width, int height, int cornerRadius)
+        {
+            RoundedCardPanel box = new RoundedCardPanel();
+            box.Location = new Point(x, y);
+            box.Size = new Size(width, height);
+            box.CornerRadius = cornerRadius;
+            box.IsInputBox = true;
+            box.FillColor = BgCanvas;
+            box.StrokeColor = BorderSubtle;
+
+            int ctrlH = innerControl.PreferredSize.Height > 0 ? innerControl.PreferredSize.Height : innerControl.Height;
+            innerControl.Location = new Point(12, Math.Max(4, (height - ctrlH) / 2));
+            innerControl.Width = Math.Max(20, width - 24);
+            if (innerControl is TextBox)
+            {
+                TextBox tb = (TextBox)innerControl;
+                if (tb.Multiline)
+                {
+                    tb.Location = new Point(12, 8);
+                    tb.Height = Math.Max(16, height - 16);
+                }
+            }
+            else if (innerControl is NumericUpDown)
+            {
+                NumericUpDown nud = (NumericUpDown)innerControl;
+                nud.Visible = false;
+
+                TextBox numTb = new TextBox();
+                numTb.BorderStyle = BorderStyle.None;
+                numTb.BackColor = BgCanvas;
+                numTb.ForeColor = TextPrimary;
+                numTb.Font = nud.Font ?? Ui(9F, FontStyle.Regular);
+                numTb.Text = nud.Value.ToString();
+                int tbH = numTb.PreferredSize.Height > 0 ? numTb.PreferredSize.Height : 18;
+                numTb.Location = new Point(12, Math.Max(4, (height - tbH) / 2));
+                numTb.Width = Math.Max(20, width - 40);
+
+                bool syncing = false;
+                nud.ValueChanged += (s, e) =>
+                {
+                    if (syncing) return;
+                    syncing = true;
+                    numTb.Text = nud.Value.ToString();
+                    syncing = false;
+                };
+                numTb.TextChanged += (s, e) =>
+                {
+                    if (syncing) return;
+                    decimal parsed;
+                    if (decimal.TryParse(numTb.Text.Trim(), out parsed))
+                    {
+                        syncing = true;
+                        decimal clamped = Math.Max(nud.Minimum, Math.Min(nud.Maximum, parsed));
+                        if (nud.Value != clamped) nud.Value = clamped;
+                        syncing = false;
+                    }
+                };
+                numTb.Leave += (s, e) =>
+                {
+                    numTb.Text = nud.Value.ToString();
+                };
+                numTb.KeyDown += (s, e) =>
+                {
+                    if (e.KeyCode == Keys.Up) { nud.UpButton(); e.Handled = true; }
+                    else if (e.KeyCode == Keys.Down) { nud.DownButton(); e.Handled = true; }
+                };
+                numTb.GotFocus += (s, e) => { box.HasFocusHighlight = true; box.Invalidate(); };
+                numTb.LostFocus += (s, e) => { box.HasFocusHighlight = false; box.Invalidate(); };
+
+                NumericStepperButtons stepper = new NumericStepperButtons(nud);
+                stepper.Location = new Point(width - 24, 5);
+                stepper.Size = new Size(19, Math.Max(16, height - 10));
+
+                box.Controls.Add(numTb);
+                box.Controls.Add(stepper);
+            }
+
+            innerControl.GotFocus += (s, e) =>
+            {
+                box.HasFocusHighlight = true;
+                box.Invalidate();
+            };
+            innerControl.LostFocus += (s, e) =>
+            {
+                box.HasFocusHighlight = false;
+                box.Invalidate();
+            };
+
+            box.Controls.Add(innerControl);
+            return box;
+        }
+
+        public static RoundedCardPanel CreateRoundedTextBox(int x, int y, int w, int h, bool multiline, out TextBox tb)
+        {
+            tb = new TextBox();
+            tb.Multiline = multiline;
+            tb.BackColor = BgCanvas;
+            tb.ForeColor = TextPrimary;
+            tb.BorderStyle = BorderStyle.None;
+            ApplyDarkScrollbars(tb);
+            return CreateRoundedInputContainer(tb, x, y, w, h, 8);
+        }
+
+        public static Label CreateKeyLabel(string text, int x, int y, int width = 128)
+        {
+            Label lbl = new BufferedLabel();
+            lbl.Text = text;
+            lbl.Location = new Point(x, y);
+            lbl.Size = new Size(width, 20);
+            lbl.ForeColor = TextMuted;
+            lbl.BackColor = BgSurface;
+            return lbl;
+        }
+
+        public static Label CreateValueLabel(string text, int x, int y, int width)
+        {
+            Label lbl = new BufferedLabel();
+            lbl.Text = text;
+            lbl.Location = new Point(x, y);
+            lbl.Size = new Size(width, 20);
+            lbl.AutoEllipsis = true;
+            lbl.ForeColor = TextPrimary;
+            lbl.BackColor = BgSurface;
+            return lbl;
+        }
+
+        private static bool Is(Color c, int r, int g, int b)
+        {
+            return c.A == 255 && c.R == r && c.G == g && c.B == b;
+        }
+
+        public static Color MapTextToken(Color c)
+        {
+            if (Is(c, 238, 240, 246) || Is(c, 28, 30, 36) || Is(c, 248, 250, 252) || Is(c, 244, 241, 234) || Is(c, 15, 23, 42) || Is(c, 22, 24, 27)) return TextPrimary;
+            if (Is(c, 176, 182, 196) || Is(c, 78, 82, 94) || Is(c, 203, 213, 225) || Is(c, 184, 187, 192) || Is(c, 51, 65, 85) || Is(c, 74, 78, 84)) return TextSecondary;
+            if (Is(c, 118, 124, 140) || Is(c, 120, 125, 138) || Is(c, 148, 163, 184) || Is(c, 124, 128, 135) || Is(c, 100, 116, 139) || Is(c, 123, 127, 134)) return TextMuted;
+            if (Is(c, 124, 114, 246) || Is(c, 136, 152, 252) || Is(c, 94, 78, 214) || Is(c, 16, 185, 129) || Is(c, 233, 161, 59) || Is(c, 14, 165, 233)) return AccentOnSurface;
+            if (Is(c, 239, 83, 80) || Is(c, 239, 68, 68) || Is(c, 217, 105, 95)) return AccentDanger;
+            if (Is(c, 52, 199, 89) || Is(c, 52, 211, 153) || Is(c, 116, 181, 140) || Is(c, 4, 120, 87)) return AccentSuccess;
+            return c;
+        }
+
+        public static Color MapSurfaceToken(Color c)
+        {
+            if (Is(c, 25, 27, 34) || Is(c, 243, 243, 246) || Is(c, 255, 255, 255) || Is(c, 252, 251, 248) || Is(c, 17, 24, 39) || Is(c, 21, 23, 26)) return BgSurface;
+            if (Is(c, 19, 20, 26) || Is(c, 234, 234, 237) || Is(c, 241, 245, 249) || Is(c, 242, 241, 237) || Is(c, 10, 14, 22) || Is(c, 13, 14, 16)) return BgCanvas;
+            if (Is(c, 38, 41, 52) || Is(c, 216, 217, 223) || Is(c, 226, 232, 240) || Is(c, 231, 228, 220) || Is(c, 27, 37, 56) || Is(c, 34, 38, 43)) return BgElevated;
+            if (Is(c, 33, 35, 44) || Is(c, 223, 223, 228) || Is(c, 20, 29, 47) || Is(c, 240, 238, 232) || Is(c, 27, 30, 34)) return BgHeader;
+            return c;
+        }
+
+        public static void ApplyDwmWindowChrome(Form form)
+        {
+            if (form == null || !form.IsHandleCreated) return;
+            try
+            {
+                int useDark = IsLightMode ? 0 : 1;
+                DwmSetWindowAttribute(form.Handle, 20, ref useDark, sizeof(int));
+                DwmSetWindowAttribute(form.Handle, 19, ref useDark, sizeof(int));
+                int roundPref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(form.Handle, 33, ref roundPref, sizeof(int));
+            }
+            catch { }
+        }
+
+        public static void ApplyDarkWindowChrome(Form form)
+        {
+            if (form == null || form.IsDisposed) return;
+            form.BackColor = BgCanvas;
+            form.ForeColor = TextPrimary;
+            IconFactory.ApplyWindowIcons(form, false);
+
+            if (form.IsHandleCreated)
+            {
+                ApplyDwmWindowChrome(form);
+                return;
+            }
+
+            EventHandler onCreated = null;
+            onCreated = (s, e) =>
+            {
+                form.HandleCreated -= onCreated;
+                ApplyDwmWindowChrome(form);
+            };
+            form.HandleCreated += onCreated;
+        }
+
+        private static void ApplyScrollbarsThemeHandle(Control ctrl)
+        {
+            if (ctrl == null || ctrl.IsDisposed || !ctrl.IsHandleCreated) return;
+            try
+            {
+                SetWindowTheme(ctrl.Handle, IsLightMode ? "Explorer" : "DarkMode_Explorer", null);
+            }
+            catch { }
+        }
+
+        public static void ApplyDarkScrollbars(Control ctrl)
+        {
+            if (ctrl == null || ctrl.IsDisposed) return;
+            if (ctrl.IsHandleCreated)
+            {
+                ApplyScrollbarsThemeHandle(ctrl);
+                return;
+            }
+
+            EventHandler onCreated = null;
+            onCreated = (s, e) =>
+            {
+                ctrl.HandleCreated -= onCreated;
+                ApplyScrollbarsThemeHandle(ctrl);
+            };
+            ctrl.HandleCreated += onCreated;
+        }
+
+        public static void ApplyThemeToControlTree(Control root)
+        {
+            if (root == null || root.IsDisposed) return;
+            ApplyThemeToControlNode(root);
+            root.Invalidate(true);
+        }
+
+        private static void ApplyThemeToControlNode(Control node)
+        {
+            if (node == null || node.IsDisposed) return;
+
+            Form f = node as Form;
+            if (f != null)
+            {
+                f.BackColor = BgCanvas;
+                f.ForeColor = TextPrimary;
+                ApplyDwmWindowChrome(f);
+            }
+            else if (node is RoundedCardPanel)
+            {
+                RoundedCardPanel rcp = (RoundedCardPanel)node;
+                rcp.BackColor = rcp.IsInputBox ? BgCanvas : MapSurfaceToken(rcp.BackColor);
+            }
+            else if (node is BufferedListView)
+            {
+                BufferedListView lv = (BufferedListView)node;
+                lv.BackColor = lv.ProgressColumnIndex >= 0 ? BgCanvas : BgSurface;
+                lv.ForeColor = TextPrimary;
+            }
+            else if (node is BufferedCategoryList || node is SegmentVisualizerPanel)
+            {
+                node.BackColor = BgSurface;
+                node.ForeColor = TextPrimary;
+            }
+            else if (node is TextBox || node is NumericUpDown || node is ComboBox)
+            {
+                node.BackColor = BgCanvas;
+                node.ForeColor = TextPrimary;
+                ApplyDarkScrollbars(node);
+            }
+            else if (node is RoundedButton)
+            {
+                RoundedButton rb = (RoundedButton)node;
+                if (rb.BaseColor != Color.Transparent && rb.Variant != ButtonVariant.Primary)
+                {
+                    rb.BaseColor = MapSurfaceToken(rb.BaseColor);
+                }
+                rb.HoverColor = HoverWash;
+                rb.BorderColor = BorderSubtle;
+                rb.ForeColor = MapTextToken(rb.ForeColor);
+            }
+            else if (node is Label || node is CheckBox || node is RadioButton)
+            {
+                if (node.BackColor != Color.Transparent)
+                {
+                    node.BackColor = MapSurfaceToken(node.BackColor);
+                }
+                node.ForeColor = MapTextToken(node.ForeColor);
+            }
+            else if (node is Panel && !(node is RoundedCardPanel))
+            {
+                node.BackColor = MapSurfaceToken(node.BackColor);
+            }
+
+            foreach (Control child in node.Controls)
+            {
+                ApplyThemeToControlNode(child);
+            }
+        }
+
+        public static void ConfigureDarkListView(BufferedListView lv, int progressColumnIndex)
+        {
+            lv.ProgressColumnIndex = progressColumnIndex;
+            lv.BackColor = progressColumnIndex >= 0 ? BgCanvas : BgSurface;
+            lv.ForeColor = TextPrimary;
+            lv.RecalculateColumnWidths();
+            lv.Invalidate();
+        }
+    }
+}
