@@ -125,7 +125,12 @@ namespace HyperFetch
         private readonly Action<DownloadItem> _onUpdated;
 
         private const long MinSplitBytes = 256 * 1024; // 256 KB minimum remaining to split
+        private const long ActiveSplitMinRemainingBytes = 2 * 1024 * 1024; // 2 MB floor before splitting a live stream
+        private const double ActiveSplitMinEtaSeconds = 2.0; // leave healthy streams finishing within 2s alone
+        private const double ActiveSplitStartupGraceSeconds = 1.0; // wait for initial speed sample on Receiving
+        private const double ConnectingSplitGraceSeconds = 2.0; // do not split mid-TTFB handshake
         private const int OverlapWindowBytes = 16 * 1024;
+        private readonly Dictionary<int, long> _segStatusTicks = new Dictionary<int, long>();
         private const int TransferBufferBytes = 81920; // 80 KB (< 85 KB LOH threshold)
         private const int FileStreamBufferBytes = 65536;
         private const int MaxPooledBuffers = 32;
@@ -1387,6 +1392,10 @@ namespace HyperFetch
                     _runStartedUtc = DateTime.UtcNow;
                 _effectiveConnections = NormalizedMaxConnections();
                 _item.AdaptiveConnections = EffectiveConnections;
+                lock (_segLock)
+                {
+                    _segStatusTicks.Clear();
+                }
 
                 if (_item.TotalBytes <= 0 || _item.Segments == null || _item.Segments.Count == 0)
                 {
@@ -2142,7 +2151,9 @@ namespace HyperFetch
                         }
 
                         int spawned = 0;
-                        while (!workerToken.IsCancellationRequested && spawned < EffectiveConnections)
+                        while (!workerToken.IsCancellationRequested &&
+                               spawned < EffectiveConnections &&
+                               Thread.VolatileRead(ref _activeWorkers) < EffectiveConnections)
                         {
                             SegmentState next = TryClaimNextPendingSegment();
                             if (next == null) break;
@@ -2174,13 +2185,18 @@ namespace HyperFetch
 
         private SegmentState TryClaimNextPendingSegment()
         {
+            if (Thread.VolatileRead(ref _activeWorkers) > EffectiveConnections)
+                return null;
+
             lock (_segLock)
             {
+                long nowTicks = DateTime.UtcNow.Ticks;
                 foreach (SegmentState s in _item.Segments)
                 {
                     if (s.Status == "Waiting" && s.CurrentByte <= s.EndByte)
                     {
                         s.Status = "Connecting";
+                        _segStatusTicks[s.Id] = nowTicks;
                         return s;
                     }
                 }
@@ -2188,29 +2204,60 @@ namespace HyperFetch
             return TrySplitLargestRemainingSegment();
         }
 
+        private bool CanSplitSegmentForSteal(SegmentState s, long rem, long nowTicks)
+        {
+            if (s.Status == "Waiting")
+                return rem >= MinSplitBytes * 2;
+
+            if (s.Status != "Receiving" && s.Status != "Connecting")
+                return false;
+
+            if (rem < ActiveSplitMinRemainingBytes)
+                return false;
+
+            long statusTicks;
+            double statusAgeSec = _segStatusTicks.TryGetValue(s.Id, out statusTicks)
+                ? Math.Max(0.0, (nowTicks - statusTicks) / (double)TimeSpan.TicksPerSecond)
+                : 0.0;
+
+            if (s.Status == "Connecting")
+                return statusAgeSec >= ConnectingSplitGraceSeconds;
+
+            if (s.SpeedBps > 0)
+                return (rem / s.SpeedBps) >= ActiveSplitMinEtaSeconds;
+
+            return statusAgeSec >= ActiveSplitStartupGraceSeconds;
+        }
+
         private SegmentState TrySplitLargestRemainingSegment()
         {
+            int effective = Math.Max(1, EffectiveConnections);
+            if (Thread.VolatileRead(ref _activeWorkers) > effective)
+                return null;
+
+            int maxSegments = Math.Min(64, Math.Max(2, effective * 2));
             lock (_segLock)
             {
-                if (_item.Segments.Count >= 64) return null;
+                if (_item.Segments.Count >= maxSegments) return null;
 
+                long nowTicks = DateTime.UtcNow.Ticks;
                 SegmentState largest = null;
                 long maxRem = 0;
 
                 foreach (SegmentState s in _item.Segments)
                 {
-                    if (s.Status == "Receiving" || s.Status == "Connecting" || s.Status == "Waiting")
+                    long rem = s.EndByte - s.CurrentByte + 1;
+                    if (!CanSplitSegmentForSteal(s, rem, nowTicks))
+                        continue;
+
+                    if (rem > maxRem)
                     {
-                        long rem = s.EndByte - s.CurrentByte + 1;
-                        if (rem > maxRem)
-                        {
-                            maxRem = rem;
-                            largest = s;
-                        }
+                        maxRem = rem;
+                        largest = s;
                     }
                 }
 
-                if (largest == null || maxRem < MinSplitBytes * 2)
+                if (largest == null)
                     return null;
 
                 long mid = largest.CurrentByte + (maxRem / 2);
@@ -2226,6 +2273,7 @@ namespace HyperFetch
                     Status = "Connecting"
                 };
 
+                _segStatusTicks[newSeg.Id] = nowTicks;
                 _item.Segments.Add(newSeg);
                 return newSeg;
             }
@@ -2256,6 +2304,7 @@ namespace HyperFetch
                         return;
                     }
                     seg.Status = "Connecting";
+                    _segStatusTicks[seg.Id] = DateTime.UtcNow.Ticks;
                 }
 
                 try
@@ -2304,6 +2353,7 @@ namespace HyperFetch
                             lock (_segLock)
                             {
                                 seg.Status = "Receiving";
+                                _segStatusTicks[seg.Id] = DateTime.UtcNow.Ticks;
                             }
 
                             if (netStream != null)
@@ -2345,7 +2395,11 @@ namespace HyperFetch
                                         windowBytes += toWrite;
                                         if (segSw.ElapsedMilliseconds >= 400)
                                         {
-                                            seg.SpeedBps = windowBytes / segSw.Elapsed.TotalSeconds;
+                                            double speedBps = windowBytes / segSw.Elapsed.TotalSeconds;
+                                            lock (_segLock)
+                                            {
+                                                seg.SpeedBps = speedBps;
+                                            }
                                             windowBytes = 0;
                                             segSw.Restart();
                                         }

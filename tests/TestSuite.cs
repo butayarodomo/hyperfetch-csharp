@@ -446,6 +446,16 @@ namespace HyperFetchTests
             }
             Console.WriteLine("[PASS] Test 30 Hyperfetch branding, Hyperfetch.ico, Hex Core icon, /api/ping app name, and zero ABDM labels verified");
 
+            // ---- Test 31: MaxConnections=8 cap and tail-splitting connection churn prevention ----
+            string tailInfo;
+            string tailErr = RunTailSplitAndConnectionCapTest(out tailInfo);
+            if (tailErr != null)
+            {
+                Console.WriteLine("[FAIL] Test 31 tail-split & connection cap: " + tailErr);
+                return 1;
+            }
+            Console.WriteLine("[PASS] Test 31 MaxConnections=8 strictly capped with zero tail-splitting storm (" + tailInfo + ")");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -3617,6 +3627,60 @@ namespace HyperFetchTests
             sta.Start();
             sta.Join();
             if (uiErr != null) return uiErr;
+
+            return null;
+        }
+
+        private static string RunTailSplitAndConnectionCapTest(out string info)
+        {
+            info = "";
+            // 24 MB payload => 8 initial 3 MB segments (each > 2 MB ActiveSplitMinRemainingBytes).
+            // Healthy fast streams finishing within < 2s must not trigger tail-splitting churn.
+            byte[] data = new byte[24 * 1024 * 1024];
+            new Random(88088).NextBytes(data);
+            string expectedSha = Sha256Hex(data);
+
+            using (FeatureServer srv = new FeatureServer(0, data, null, "\"v-tail-cap-8\""))
+            {
+                string outPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tail_cap_24mb.bin");
+                DeleteTestArtefact(outPath);
+
+                DownloadItem item = new DownloadItem
+                {
+                    Url = srv.UrlFor("/tail24.bin"),
+                    FileName = "tail24.bin",
+                    SavePath = outPath,
+                    Category = "Programs",
+                    MaxConnections = 8
+                };
+
+                DownloadRunner runner = new DownloadRunner(item, null);
+                runner.Start();
+                while (runner.IsRunning) Thread.Sleep(25);
+
+                string actualSha = File.Exists(outPath) ? Sha256Hex(File.ReadAllBytes(outPath)) : "(missing)";
+                string coverage = CheckSegmentCoverage(item);
+                DeleteTestArtefact(outPath);
+
+                int segCount = item.Segments == null ? -1 : item.Segments.Count;
+                info = string.Format("segs={0} requests={1} peakWorkers={2} srvMaxActive={3}",
+                    segCount, srv.RequestCount, runner.PeakActiveWorkers, srv.MaxObservedConcurrency);
+
+                if (item.Status != "Completed")
+                    return "24 MB download ended as " + item.Status + ": " + item.ErrorMessage + " (" + info + ")";
+                if (actualSha != expectedSha)
+                    return "24 MB download bytes corrupted (" + info + ")";
+                if (coverage != null)
+                    return "segment coverage error: " + coverage + " (" + info + ")";
+                if (runner.PeakActiveWorkers > 8 || runner.PeakActiveWorkers < 1)
+                    return "PeakActiveWorkers exceeded MaxConnections=8 (" + info + ")";
+                if (item.Segments == null || segCount > 16)
+                    return "segment count exceeded 2*MaxConnections cap (" + info + ")";
+                if (srv.RequestCount > 11)
+                    return "excessive tail-splitting opened too many HTTP requests (" + info + ")";
+                if (srv.MaxObservedConcurrency > 9)
+                    return "server observed > 9 concurrent requests (even allowing probe overlap) (" + info + ")";
+            }
 
             return null;
         }
