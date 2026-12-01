@@ -708,6 +708,7 @@ namespace HyperFetch
             this.Show();
             if (this.WindowState == FormWindowState.Minimized)
                 this.WindowState = FormWindowState.Normal;
+            DarkTheme.ApplyDwmWindowChrome(this);
             this.BringToFront();
             this.Activate();
             try { SetForegroundWindow(this.Handle); } catch { }

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -103,6 +104,15 @@ namespace HyperFetch
             catch { }
         }
 
+        private sealed class WindowIconState
+        {
+            public bool ActiveDownload;
+            public bool Hooked;
+        }
+
+        private static readonly ConditionalWeakTable<Form, WindowIconState> _windowIconForms =
+            new ConditionalWeakTable<Form, WindowIconState>();
+
         public static void ApplyWindowIcons(Form form, bool activeDownload = false)
         {
             if (form == null || form.IsDisposed) return;
@@ -112,19 +122,18 @@ namespace HyperFetch
             }
             catch { }
 
+            WindowIconState state = _windowIconForms.GetOrCreateValue(form);
+            state.ActiveDownload = activeDownload;
+            if (!state.Hooked)
+            {
+                state.Hooked = true;
+                form.HandleCreated += (s, e) => ApplyNativeWindowIcons(form, state.ActiveDownload);
+            }
+
             if (form.IsHandleCreated)
             {
                 ApplyNativeWindowIcons(form, activeDownload);
-                return;
             }
-
-            EventHandler applyNative = null;
-            applyNative = (s, e) =>
-            {
-                form.HandleCreated -= applyNative;
-                ApplyNativeWindowIcons(form, activeDownload);
-            };
-            form.HandleCreated += applyNative;
         }
 
         public static GraphicsPath CreateSquirclePath(RectangleF rect, float radius)

@@ -1394,8 +1394,10 @@ namespace HyperFetchTests
             string uiErr = null;
             Thread t = new Thread(() =>
             {
+                bool prevLight = DarkTheme.IsLightMode;
                 try
                 {
+                    DarkTheme.SetTheme("Dark");
                     MainForm hidden = new MainForm(new string[] { "--tray" }, false);
                     hidden.StartPosition = FormStartPosition.Manual;
                     hidden.Location = new Point(-3600, -3600);
@@ -1408,6 +1410,7 @@ namespace HyperFetchTests
                         hidden.Dispose();
                         return;
                     }
+                    IntPtr initialHandle = hidden.Handle;
 
                     string testEvName = "Local\\HyperFetch_TestShow_" + Guid.NewGuid().ToString("N");
                     hidden.RegisterShowWindowWakeup(testEvName);
@@ -1430,6 +1433,58 @@ namespace HyperFetchTests
                         hidden.Dispose();
                         return;
                     }
+
+                    bool appliedLight;
+                    if (!DarkTheme.HasAppliedChromeToCurrentHandle(hidden, out appliedLight) || appliedLight)
+                    {
+                        uiErr = "DWM dark chrome was not applied to restored handle (initial=" + initialHandle + ", current=" + hidden.Handle + ", appliedLight=" + appliedLight + ")";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+                    bool dwmDark;
+                    if (DarkTheme.TryQueryDwmDarkMode(hidden, out dwmDark) && !dwmDark)
+                    {
+                        uiErr = "DWM dark mode attribute was not enabled after --tray restore";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+
+                    DarkTheme.SetTheme("Light");
+                    DarkTheme.ApplyDwmWindowChrome(hidden);
+                    if (!DarkTheme.HasAppliedChromeToCurrentHandle(hidden, out appliedLight) || !appliedLight)
+                    {
+                        uiErr = "DWM chrome did not record Light mode after toggle";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+                    if (DarkTheme.TryQueryDwmDarkMode(hidden, out dwmDark) && dwmDark)
+                    {
+                        uiErr = "DWM dark mode attribute stayed enabled after toggling to Light";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+
+                    DarkTheme.SetTheme("Dark");
+                    DarkTheme.ApplyDwmWindowChrome(hidden);
+                    if (!DarkTheme.HasAppliedChromeToCurrentHandle(hidden, out appliedLight) || appliedLight)
+                    {
+                        uiErr = "DWM chrome did not record Dark mode after toggling back";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+                    if (DarkTheme.TryQueryDwmDarkMode(hidden, out dwmDark) && !dwmDark)
+                    {
+                        uiErr = "DWM dark mode attribute was not re-enabled after toggling back to Dark";
+                        hidden.ShutdownRuntime();
+                        hidden.Dispose();
+                        return;
+                    }
+
                     hidden.ShutdownRuntime();
                     hidden.Dispose();
 
@@ -1451,6 +1506,10 @@ namespace HyperFetchTests
                 catch (Exception ex)
                 {
                     uiErr = ex.GetType().Name + ": " + ex.Message;
+                }
+                finally
+                {
+                    DarkTheme.SetTheme(prevLight ? "Light" : "Dark");
                 }
             });
             t.SetApartmentState(ApartmentState.STA);

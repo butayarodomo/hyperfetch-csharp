@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -231,11 +232,40 @@ namespace HyperFetch
             if (ctrl.Text != safe) ctrl.Text = safe;
         }
 
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int attrValue, int attrSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         [DllImport("uxtheme.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+        private sealed class ChromeHookState
+        {
+            public bool Hooked;
+            public bool HasApplied;
+            public IntPtr LastAppliedHandle;
+            public bool LastAppliedLightMode;
+        }
+
+        private static readonly ConditionalWeakTable<Form, ChromeHookState> _chromeHookedForms =
+            new ConditionalWeakTable<Form, ChromeHookState>();
+
+        private static readonly ConditionalWeakTable<Control, object> _scrollbarHookedControls =
+            new ConditionalWeakTable<Control, object>();
 
         public static GraphicsPath CreateRoundRect(RectangleF rect, float radius)
         {
@@ -467,16 +497,70 @@ namespace HyperFetch
 
         public static void ApplyDwmWindowChrome(Form form)
         {
-            if (form == null || !form.IsHandleCreated) return;
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
             try
             {
+                IntPtr hwnd = form.Handle;
                 int useDark = IsLightMode ? 0 : 1;
-                DwmSetWindowAttribute(form.Handle, 20, ref useDark, sizeof(int));
-                DwmSetWindowAttribute(form.Handle, 19, ref useDark, sizeof(int));
+                int hr = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+                if (hr != 0)
+                {
+                    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, ref useDark, sizeof(int));
+                }
                 int roundPref = 2; // DWMWCP_ROUND
-                DwmSetWindowAttribute(form.Handle, 33, ref roundPref, sizeof(int));
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref roundPref, sizeof(int));
+
+                ChromeHookState state = _chromeHookedForms.GetOrCreateValue(form);
+                state.LastAppliedHandle = hwnd;
+                state.LastAppliedLightMode = IsLightMode;
+                state.HasApplied = true;
+
+                if (form.Visible)
+                {
+                    SetWindowPos(
+                        hwnd,
+                        IntPtr.Zero,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
             }
             catch { }
+        }
+
+        public static bool HasAppliedChromeToCurrentHandle(Form form, out bool appliedLightMode)
+        {
+            appliedLightMode = false;
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return false;
+            ChromeHookState state;
+            if (!_chromeHookedForms.TryGetValue(form, out state) || !state.HasApplied) return false;
+            if (state.LastAppliedHandle != form.Handle) return false;
+            appliedLightMode = state.LastAppliedLightMode;
+            return true;
+        }
+
+        public static bool TryQueryDwmDarkMode(Form form, out bool isDark)
+        {
+            isDark = false;
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return false;
+            try
+            {
+                int val = 0;
+                int hr = DwmGetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, out val, sizeof(int));
+                if (hr != 0)
+                {
+                    hr = DwmGetWindowAttribute(form.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, out val, sizeof(int));
+                }
+                if (hr == 0)
+                {
+                    isDark = (val != 0);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static void ApplyDarkWindowChrome(Form form)
@@ -486,19 +570,26 @@ namespace HyperFetch
             form.ForeColor = TextPrimary;
             IconFactory.ApplyWindowIcons(form, false);
 
+            ChromeHookState state = _chromeHookedForms.GetOrCreateValue(form);
+            if (!state.Hooked)
+            {
+                state.Hooked = true;
+                // Keep handlers attached across handle recreations (e.g. ShowInTaskbar changes on tray restore).
+                form.HandleCreated += (s, e) => ApplyDwmWindowChrome(form);
+                form.Shown += (s, e) => ApplyDwmWindowChrome(form);
+                form.VisibleChanged += (s, e) =>
+                {
+                    if (form.Visible && !form.IsDisposed && form.IsHandleCreated)
+                    {
+                        ApplyDwmWindowChrome(form);
+                    }
+                };
+            }
+
             if (form.IsHandleCreated)
             {
                 ApplyDwmWindowChrome(form);
-                return;
             }
-
-            EventHandler onCreated = null;
-            onCreated = (s, e) =>
-            {
-                form.HandleCreated -= onCreated;
-                ApplyDwmWindowChrome(form);
-            };
-            form.HandleCreated += onCreated;
         }
 
         private static void ApplyScrollbarsThemeHandle(Control ctrl)
@@ -514,19 +605,18 @@ namespace HyperFetch
         public static void ApplyDarkScrollbars(Control ctrl)
         {
             if (ctrl == null || ctrl.IsDisposed) return;
+
+            object existing;
+            if (!_scrollbarHookedControls.TryGetValue(ctrl, out existing))
+            {
+                _scrollbarHookedControls.Add(ctrl, new object());
+                ctrl.HandleCreated += (s, e) => ApplyScrollbarsThemeHandle(ctrl);
+            }
+
             if (ctrl.IsHandleCreated)
             {
                 ApplyScrollbarsThemeHandle(ctrl);
-                return;
             }
-
-            EventHandler onCreated = null;
-            onCreated = (s, e) =>
-            {
-                ctrl.HandleCreated -= onCreated;
-                ApplyScrollbarsThemeHandle(ctrl);
-            };
-            ctrl.HandleCreated += onCreated;
         }
 
         public static void ApplyThemeToControlTree(Control root)
