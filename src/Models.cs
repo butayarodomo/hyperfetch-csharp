@@ -546,7 +546,7 @@ namespace HyperFetch
     public static class AppConstants
     {
         public const string AppName = "Hyperfetch";
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.6";
         public const int DefaultPort = 10014;
         public const int DefaultConnections = 8;
         public const string ShowWindowEventName = "Local\\HyperFetch_ShowWindow_Event";
@@ -671,7 +671,7 @@ namespace HyperFetch
         {
             get
             {
-                if (TotalBytes <= 0) return Status == "Completed" ? 100.0 : 0.0;
+                if (TotalBytes <= 0) return (Status == "Completed" || Status == "Verifying") ? 100.0 : 0.0;
                 double pct = (double)DownloadedBytes * 100.0 / (double)TotalBytes;
                 return Math.Max(0.0, Math.Min(100.0, pct));
             }

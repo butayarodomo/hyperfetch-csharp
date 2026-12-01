@@ -31,6 +31,7 @@ namespace HyperFetch
         private Label _lblEta;
         private Label _lblResume;
         private Label _lblNotice;
+        private VerifyingNoticeBanner _verifyBanner;
         private Label _lblPartsBadge;
         private Label _lblHeroPercent;
         private Label _lblHeroFile;
@@ -146,9 +147,82 @@ namespace HyperFetch
             this.SetBounds(clampedX, clampedY, w, h);
         }
 
+        private sealed class VerifyingNoticeBanner : Control
+        {
+            private string _messageText = "";
+
+            public string MessageText
+            {
+                get { return _messageText; }
+                set
+                {
+                    string safe = value ?? "";
+                    if (_messageText == safe) return;
+                    _messageText = safe;
+                    this.Invalidate();
+                }
+            }
+
+            public VerifyingNoticeBanner()
+            {
+                this.SetStyle(
+                    ControlStyles.UserPaint |
+                    ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.OptimizedDoubleBuffer |
+                    ControlStyles.ResizeRedraw,
+                    true);
+                this.DoubleBuffered = true;
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs pevent)
+            {
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+
+                using (SolidBrush clear = new SolidBrush(DarkTheme.BgSurface))
+                {
+                    g.FillRectangle(clear, this.ClientRectangle);
+                }
+
+                RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(4f, this.Width - 1.5f), Math.Max(4f, this.Height - 1.5f));
+                using (System.Drawing.Drawing2D.GraphicsPath path = DarkTheme.CreateRoundRect(rect, 6f))
+                using (SolidBrush fill = new SolidBrush(DarkTheme.AccentSoft))
+                using (Pen border = new Pen(DarkTheme.AccentPurple, 1f))
+                {
+                    g.FillPath(fill, path);
+                    g.DrawPath(border, path);
+                }
+
+                if (!string.IsNullOrEmpty(_messageText))
+                {
+                    Rectangle textRect = new Rectangle(10, 0, Math.Max(0, this.Width - 20), this.Height);
+                    TextRenderer.DrawText(
+                        g,
+                        _messageText,
+                        DarkTheme.Ui(8.5F, FontStyle.Regular),
+                        textRect,
+                        DarkTheme.AccentOnSurface,
+                        DarkTheme.AccentSoft,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                }
+            }
+        }
+
+        private string FormatProgressTitle()
+        {
+            if (string.Equals(_item.Status, "Verifying", StringComparison.OrdinalIgnoreCase))
+                return "Verifying - " + _item.FileName;
+            return string.Format("{0:0.0}% - {1}", _item.ProgressPercent, _item.FileName);
+        }
+
         private void InitializeLayout()
         {
-            this.Text = string.Format("{0:0.0}% - {1}", _item.ProgressPercent, _item.FileName);
+            this.Text = FormatProgressTitle();
             this.Size = new Size(680, 540);
             this.MinimumSize = new Size(620, 500);
             this.StartPosition = FormStartPosition.CenterScreen;
@@ -170,9 +244,9 @@ namespace HyperFetch
             // 1. TOP INFO CARD (Tab Header + Key-Value Rows)
             // -----------------------------------------------------------------
             RoundedCardPanel statsCard = new RoundedCardPanel();
-            statsCard.Size = new Size(636, 224);
+            statsCard.Size = new Size(636, 228);
             statsCard.Dock = DockStyle.Top;
-            statsCard.Height = 224;
+            statsCard.Height = 228;
             statsCard.CornerRadius = 10;
             statsCard.FillColor = DarkTheme.BgSurface;
             statsCard.StrokeColor = DarkTheme.BorderSubtle;
@@ -293,6 +367,13 @@ namespace HyperFetch
             _lblNotice.Visible = false;
             statsCard.Controls.Add(_lblNotice);
 
+            _verifyBanner = new VerifyingNoticeBanner();
+            _verifyBanner.Location = new Point(keyX, 192);
+            _verifyBanner.Size = new Size(statsCard.Width - (keyX * 2), 28);
+            _verifyBanner.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            _verifyBanner.Visible = false;
+            statsCard.Controls.Add(_verifyBanner);
+
             Action layoutStatsRows = () =>
             {
                 int cw = Math.Max(420, statsCard.ClientSize.Width);
@@ -316,6 +397,7 @@ namespace HyperFetch
                 _lblSpeed.SetBounds(valX, 166, spW, 20);
                 _lblEta.SetBounds(etaX, 166, etaW, 20);
                 _lblNotice.SetBounds(keyX, 194, Math.Max(120, cw - (keyX * 2)), 20);
+                _verifyBanner.SetBounds(keyX, 192, Math.Max(120, cw - (keyX * 2)), 28);
             };
             statsCard.Layout += (s, e) => layoutStatsRows();
             layoutStatsRows();
@@ -823,6 +905,7 @@ namespace HyperFetch
 
             UpdateCompletedStats();
             DarkTheme.ApplyThemeToControlTree(_pnlCompleted);
+            if (_meter != null) _meter.IsVerifying = false;
             if (_uiTimer != null) _uiTimer.Interval = 1000;
             this.BringToFront();
             this.Activate();
@@ -846,7 +929,7 @@ namespace HyperFetch
             this.MaximumSize = Size.Empty;
             ApplyModeBounds(680, 540, centerBeforeResize);
 
-            this.Text = string.Format("{0:0.0}% - {1}", _item.ProgressPercent, _item.FileName);
+            this.Text = FormatProgressTitle();
             if (_uiTimer != null) _uiTimer.Interval = 250;
             RefreshStats();
         }
@@ -1075,11 +1158,29 @@ namespace HyperFetch
                 if (_btnReturnSummary.Visible != wantRet) _btnReturnSummary.Visible = wantRet;
             }
 
-            DarkTheme.SetControlText(this, string.Format("{0:0.0}% - {1}", _item.ProgressPercent, _item.FileName));
+            bool verifying = string.Equals(_item.Status, "Verifying", StringComparison.OrdinalIgnoreCase);
+            if (_uiTimer != null)
+            {
+                int targetInterval = verifying ? 100 : 250;
+                if (_uiTimer.Interval != targetInterval) _uiTimer.Interval = targetInterval;
+            }
+
+            DarkTheme.SetControlText(this, FormatProgressTitle());
             DarkTheme.SetControlText(_lblUrl, _item.Url);
             DarkTheme.SetControlText(_lblHeroFile, _item.FileName);
-            DarkTheme.SetControlText(_lblHeroPercent, string.Format("{0:0.0}%", _item.ProgressPercent));
-            Color heroCol = _item.ProgressPercent >= 99.9 ? DarkTheme.AccentSuccess : DarkTheme.AccentOnSurface;
+            double displayPct = verifying ? 100.0 : _item.ProgressPercent;
+            DarkTheme.SetControlText(_lblHeroPercent, string.Format("{0:0.0}%", displayPct));
+            Color heroCol;
+            if (_item.Status == "Error")
+                heroCol = DarkTheme.AccentDanger;
+            else if (verifying)
+                heroCol = DarkTheme.AccentPurple;
+            else if (_item.Status == "Paused")
+                heroCol = DarkTheme.AccentPaused;
+            else if (_item.Status == "Completed" || _item.ProgressPercent >= 99.9)
+                heroCol = DarkTheme.AccentSuccess;
+            else
+                heroCol = DarkTheme.AccentOnSurface;
             if (_lblHeroPercent.ForeColor != heroCol) _lblHeroPercent.ForeColor = heroCol;
 
             List<SegmentState> segs = DarkTheme.SnapshotSegments(_item);
@@ -1092,25 +1193,54 @@ namespace HyperFetch
             }
             DarkTheme.SetControlText(_lblPartsBadge, totalParts > 0 ? string.Format("{0}/{1} parts", activeParts, totalParts) : "Single stream");
 
-            if (_meter != null) _meter.Value = _item.ProgressPercent;
-            string statusText = _item.Status ?? "";
+            if (_meter != null)
+            {
+                _meter.IsVerifying = verifying;
+                _meter.Value = displayPct;
+            }
+            string statusText = verifying
+                ? ("Verifying file integrity" + VerifyingAnimation.GetDots())
+                : (_item.Status ?? "");
             DarkTheme.SetControlText(_lblStatus, statusText);
             Color stCol = DarkTheme.GetStatusAccentColor(_item.Status);
             if (_lblStatus.ForeColor != stCol) _lblStatus.ForeColor = stCol;
 
-            string noticeText = !string.IsNullOrEmpty(_item.ErrorMessage)
-                ? ("Error: " + _item.ErrorMessage)
-                : (!string.IsNullOrEmpty(_item.RestartReason) ? ("Notice: " + _item.RestartReason) : "");
-            if (_lblNotice != null)
+            if (!string.IsNullOrEmpty(_item.ErrorMessage))
             {
-                bool hasNotice = !string.IsNullOrEmpty(noticeText);
-                if (_lblNotice.Visible != hasNotice) _lblNotice.Visible = hasNotice;
-                if (hasNotice)
+                if (_verifyBanner != null && _verifyBanner.Visible) _verifyBanner.Visible = false;
+                if (_lblNotice != null)
                 {
-                    Color ncol = !string.IsNullOrEmpty(_item.ErrorMessage) ? DarkTheme.AccentDanger : DarkTheme.AccentWarn;
-                    if (_lblNotice.ForeColor != ncol) _lblNotice.ForeColor = ncol;
-                    DarkTheme.SetControlText(_lblNotice, noticeText);
+                    if (_lblNotice.ForeColor != DarkTheme.AccentDanger) _lblNotice.ForeColor = DarkTheme.AccentDanger;
+                    DarkTheme.SetControlText(_lblNotice, "Error: " + _item.ErrorMessage);
+                    if (!_lblNotice.Visible) _lblNotice.Visible = true;
                 }
+            }
+            else if (verifying)
+            {
+                if (_lblNotice != null && _lblNotice.Visible) _lblNotice.Visible = false;
+                if (_verifyBanner != null)
+                {
+                    string verifyMsg = !string.IsNullOrWhiteSpace(_item.ExpectedHash)
+                        ? "Download reached 100%. Flushing to disk and verifying checksum..."
+                        : "Download reached 100%. Flushing to disk and verifying file integrity (SHA-256)...";
+                    _verifyBanner.MessageText = verifyMsg;
+                    if (!_verifyBanner.Visible) _verifyBanner.Visible = true;
+                }
+            }
+            else if (!string.IsNullOrEmpty(_item.RestartReason))
+            {
+                if (_verifyBanner != null && _verifyBanner.Visible) _verifyBanner.Visible = false;
+                if (_lblNotice != null)
+                {
+                    if (_lblNotice.ForeColor != DarkTheme.AccentWarn) _lblNotice.ForeColor = DarkTheme.AccentWarn;
+                    DarkTheme.SetControlText(_lblNotice, "Notice: " + _item.RestartReason);
+                    if (!_lblNotice.Visible) _lblNotice.Visible = true;
+                }
+            }
+            else
+            {
+                if (_verifyBanner != null && _verifyBanner.Visible) _verifyBanner.Visible = false;
+                if (_lblNotice != null && _lblNotice.Visible) _lblNotice.Visible = false;
             }
 
             DarkTheme.SetControlText(_lblServer, ProbeDisplay.ServerLocationLabel(_item));
@@ -1127,18 +1257,29 @@ namespace HyperFetch
             }
 
             DarkTheme.SetControlText(_lblSize, "Size: " + FormatUtils.FormatBytes(_item.TotalBytes));
-            DarkTheme.SetControlText(_lblDownloaded, string.Format("{0}  ({1:0.0}%)", FormatUtils.FormatBytes(_item.DownloadedBytes), _item.ProgressPercent));
-            DarkTheme.SetControlText(_lblSpeed, FormatUtils.FormatSpeed(_item.SpeedBps));
-            Color spdCol = _item.SpeedBps > 0 ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
-            if (_lblSpeed.ForeColor != spdCol) _lblSpeed.ForeColor = spdCol;
+            DarkTheme.SetControlText(_lblDownloaded, string.Format("{0}  ({1:0.0}%)", FormatUtils.FormatBytes(_item.DownloadedBytes), displayPct));
+            if (verifying)
+            {
+                DarkTheme.SetControlText(_lblSpeed, "Checking integrity...");
+                if (_lblSpeed.ForeColor != DarkTheme.AccentPurple) _lblSpeed.ForeColor = DarkTheme.AccentPurple;
+                DarkTheme.SetControlText(_lblEta, "");
+                if (_lblEta.Visible) _lblEta.Visible = false;
+            }
+            else
+            {
+                if (!_lblEta.Visible) _lblEta.Visible = true;
+                DarkTheme.SetControlText(_lblSpeed, FormatUtils.FormatSpeed(_item.SpeedBps));
+                Color spdCol = _item.SpeedBps > 0 ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                if (_lblSpeed.ForeColor != spdCol) _lblSpeed.ForeColor = spdCol;
 
-            long rem = Math.Max(0L, _item.TotalBytes - _item.DownloadedBytes);
-            DarkTheme.SetControlText(_lblEta, _item.Status == "Completed" ? "ETA: Done" : ("ETA: " + FormatUtils.FormatEta(rem, _item.SpeedBps) + " left"));
+                long rem = Math.Max(0L, _item.TotalBytes - _item.DownloadedBytes);
+                DarkTheme.SetControlText(_lblEta, _item.Status == "Completed" ? "ETA: Done" : ("ETA: " + FormatUtils.FormatEta(rem, _item.SpeedBps) + " left"));
+            }
             DarkTheme.SetControlText(_lblResume, "Resume: " + (_item.SupportsRange ? "Yes" : "No"));
             Color resCol = _item.SupportsRange ? DarkTheme.AccentSuccess : DarkTheme.AccentWarn;
             if (_lblResume.ForeColor != resCol) _lblResume.ForeColor = resCol;
 
-            bool canPause = _item.Status != "Completed";
+            bool canPause = _item.Status != "Completed" && !verifying;
             if (_btnPauseResume.Enabled != canPause) _btnPauseResume.Enabled = canPause;
             bool isRunning = (_item.Status == "Downloading" || _item.Status == "Connecting" || _item.Status == "Verifying");
             string prText = isRunning ? "Pause" : "Resume";

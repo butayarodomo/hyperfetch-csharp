@@ -443,6 +443,7 @@ namespace HyperFetch
     color: var(--danger);
   }
   button.danger:hover { background: rgba(217, 105, 95, 0.14); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
   .table-card {
     background: var(--bg-surface);
     border: 1px solid var(--border);
@@ -503,6 +504,7 @@ namespace HyperFetch
     background: currentColor;
   }
   .status-pill.done { color: var(--success); }
+  .status-pill.verifying { color: #a367f7; }
   .status-pill.active { color: var(--accent-text); }
   .status-pill.error { color: var(--danger); }
   .status-pill.paused { color: var(--warn); }
@@ -531,6 +533,15 @@ namespace HyperFetch
     height: 4px;
     background: var(--accent);
     border-radius: 2px;
+  }
+  .prog-fill.verifying {
+    background: linear-gradient(90deg, #56a8f5, #a367f7, #56a8f5);
+    background-size: 200% 100%;
+    animation: verifyPulse 1.2s linear infinite;
+  }
+  @keyframes verifyPulse {
+    0% { background-position: 0% 50%; }
+    100% { background-position: 200% 50%; }
   }
   .prog-fill.done { background: var(--success); }
   .prog-label {
@@ -695,12 +706,19 @@ async function poll() {
     tbody.innerHTML = list.map(it => {
       const pct = Math.max(0, Math.min(100, Number(it.ProgressPercent) || 0)).toFixed(1);
       const done = it.Status === 'Completed';
+      const verifying = it.Status === 'Verifying';
       const active = it.Status === 'Downloading' || it.Status === 'Connecting';
       const paused = it.Status === 'Paused';
-      const stClass = done ? 'done' : (active ? 'active' : (paused ? 'paused' : (it.Status === 'Error' ? 'error' : '')));
+      const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (it.Status === 'Error' ? 'error' : ''))));
+      const stLabel = verifying ? 'Verifying...' : (it.Status || '');
+      const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-');
+      const toggleDisabled = (verifying || done) ? 'disabled' : '';
+      const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
       const segs = it.Segments || [];
       let segBars = '';
-      if (it.TotalBytes > 0 && segs.length > 0) {
+      if (verifying) {
+        segBars = `<div class=""seg-map""><div class=""prog-fill verifying"" style=""position:absolute;inset:0;height:100%;border-radius:0""></div></div>`;
+      } else if (it.TotalBytes > 0 && segs.length > 0) {
         segBars = `<div class=""seg-map"">` + segs.map(s => {
           const left = (s.StartByte / it.TotalBytes * 100).toFixed(2);
           const w = Math.max(0, (Math.min(s.CurrentByte, s.EndByte + 1) - s.StartByte) / it.TotalBytes * 100).toFixed(2);
@@ -711,19 +729,19 @@ async function poll() {
       return `<tr>
         <td><strong>${escHtml(it.FileName)}</strong>${segBars}</td>
         <td>${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)}</td>
-        <td><span class=""status-pill ${stClass}"">${escHtml(it.Status)}</span></td>
+        <td><span class=""status-pill ${stClass}"">${escHtml(stLabel)}</span></td>
         <td>
           <div class=""prog-track"">
-            <div class=""prog-fill ${done ? 'done' : ''}"" style=""width:${pct}%""></div>
+            <div class=""prog-fill ${done ? 'done' : (verifying ? 'verifying' : '')}"" style=""width:${pct}%""></div>
             <div class=""prog-label"">${pct}%</div>
           </div>
         </td>
-        <td>${it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-'}</td>
+        <td>${speedLabel}</td>
         <td>${segs.length} / ${Number(it.MaxConnections) || 0}</td>
         <td>${escHtml(it.Category)}</td>
         <td>
           <div class=""act-group"">
-            <button class=""sec"" onclick=""sendAct('${idAttr}','toggle')"">${it.Status === 'Downloading' ? 'Pause' : 'Resume'}</button>
+            <button class=""sec"" ${toggleDisabled} onclick=""sendAct('${idAttr}','toggle')"">${toggleLabel}</button>
             <button class=""danger"" onclick=""sendAct('${idAttr}','delete')"">Delete</button>
           </div>
         </td>

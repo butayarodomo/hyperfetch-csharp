@@ -534,12 +534,17 @@ namespace HyperFetch
         private void StartQueueOrResumeSelected()
         {
             DownloadItem sel = GetSelectedDownload();
-            if (sel != null && sel.Status != "Completed")
+            if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
             {
                 StartOrResumeItem(sel);
                 return;
             }
-            DownloadItem firstUnfinished = FindItem(it => it.Status != "Completed");
+            DownloadItem firstUnfinished = FindItem(it =>
+                it.Status != "Completed" &&
+                it.Status != "Verifying" &&
+                it.Status != "Downloading" &&
+                it.Status != "Connecting" &&
+                it.Status != "Queued");
             if (firstUnfinished != null)
             {
                 StartOrResumeItem(firstUnfinished);
@@ -944,12 +949,15 @@ namespace HyperFetch
             }
             else if (action == "pause")
             {
-                DownloadRunner r;
-                if (_runners.TryGetValue(target.Id, out r)) { r.Pause(); }
+                if (target.Status != "Verifying")
+                {
+                    DownloadRunner r;
+                    if (_runners.TryGetValue(target.Id, out r)) { r.Pause(); }
+                }
             }
             else if (action == "resume")
             {
-                if (target.Status != "Completed") StartOrResumeItem(target);
+                if (target.Status != "Completed" && target.Status != "Verifying") StartOrResumeItem(target);
             }
             else if (action == "delete")
             {
@@ -1380,7 +1388,7 @@ namespace HyperFetch
 
         private void StartOrResumeItem(DownloadItem item)
         {
-            if (item == null || item.Status == "Completed") return;
+            if (item == null || item.Status == "Completed" || item.Status == "Verifying") return;
             DownloadRunner existing;
             if (_runners.TryGetValue(item.Id, out existing))
             {
@@ -1410,7 +1418,7 @@ namespace HyperFetch
                                 this.BeginInvoke(new Action(() =>
                                 {
                                     DownloadItem stillPresent = FindItem(x => x.Id == item.Id);
-                                    if (stillPresent != null && stillPresent.Status != "Completed")
+                                    if (stillPresent != null && stillPresent.Status != "Completed" && stillPresent.Status != "Verifying")
                                     {
                                         StartOrResumeItem(stillPresent);
                                     }
@@ -1474,7 +1482,7 @@ namespace HyperFetch
 
         private void TogglePauseResume(DownloadItem item)
         {
-            if (item == null) return;
+            if (item == null || item.Status == "Verifying") return;
             DownloadRunner runner;
             if (_runners.TryGetValue(item.Id, out runner) && runner.IsRunning)
             {
@@ -1600,7 +1608,11 @@ namespace HyperFetch
                         : string.Format("{0} / {1}", FormatUtils.FormatBytes(d.DownloadedBytes), FormatUtils.FormatBytes(d.TotalBytes)))
                     : FormatUtils.FormatBytes(d.DownloadedBytes);
                 string speedStr = FormatUtils.FormatSpeed(d.SpeedBps);
-                string etaStr = d.Status == "Completed" ? "" : (d.SpeedBps > 1.0 ? FormatUtils.FormatEta(rem, d.SpeedBps) + " left" : "");
+                string etaStr = d.Status == "Completed"
+                    ? ""
+                    : (d.Status == "Verifying"
+                        ? "Checking..."
+                        : (d.SpeedBps > 1.0 ? FormatUtils.FormatEta(rem, d.SpeedBps) + " left" : ""));
                 List<SegmentState> segSnap = DarkTheme.SnapshotSegments(d);
                 string segStr = segSnap.Count + "/" + d.MaxConnections;
 
@@ -1743,14 +1755,14 @@ namespace HyperFetch
         private void ResumeSelected()
         {
             DownloadItem sel = GetSelectedDownload();
-            if (sel != null && sel.Status != "Completed")
+            if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
                 StartOrResumeItem(sel);
         }
 
         private void PauseSelected()
         {
             DownloadItem sel = GetSelectedDownload();
-            if (sel != null)
+            if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
             {
                 DownloadRunner runner;
                 if (_runners.TryGetValue(sel.Id, out runner))
@@ -1782,9 +1794,11 @@ namespace HyperFetch
         {
             DownloadItem sel = GetSelectedDownload();
             if (sel == null) return;
-            PauseSelected();
             DownloadRunner removed;
-            _runners.TryRemove(sel.Id, out removed);
+            if (_runners.TryRemove(sel.Id, out removed))
+            {
+                removed.Pause();
+            }
             StorageManager.DeleteItemMeta(sel);
             lock (_items) { _items.Remove(sel); }
             SaveDownloadsSnapshot();

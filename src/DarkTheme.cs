@@ -216,13 +216,14 @@ namespace HyperFetch
         public static Color GetStatusAccentColor(string status)
         {
             if (string.IsNullOrEmpty(status)) return TextPrimary;
-            if (status.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) ||
-                status.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return AccentSuccess;
-            if (status.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
-                status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase) ||
-                status.StartsWith("Verifying", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
-            if (status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return AccentPaused;
-            if (status.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return AccentDanger;
+            string trimmed = status.Trim();
+            if (trimmed.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return AccentSuccess;
+            if (trimmed.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
+            if (trimmed.StartsWith("Verifying", StringComparison.OrdinalIgnoreCase)) return AccentPurple;
+            if (trimmed.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return AccentPaused;
+            if (trimmed.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return AccentDanger;
             return TextPrimary;
         }
 

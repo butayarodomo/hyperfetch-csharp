@@ -475,6 +475,15 @@ namespace HyperFetchTests
             }
             Console.WriteLine("[PASS] Test 33 fast SHA-256 & sparse preallocation (" + optInfo + ")");
 
+            // ---- Test 34: Verifying animation, shimmer meter, dots, progress window & web dashboard ----
+            string verifyAnimErr = RunVerifyingAnimationTest();
+            if (verifyAnimErr != null)
+            {
+                Console.WriteLine("[FAIL] Test 34 verifying animation: " + verifyAnimErr);
+                return 1;
+            }
+            Console.WriteLine("[PASS] Test 34 Verifying shimmer meter, animated dots, progress form banner/guards & dashboard animation verified");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -4148,6 +4157,264 @@ namespace HyperFetchTests
                 return "sparse attribute toggle failed (set=" + sparseAfterSet + ", stillSparseAfterClear=" + sparseAfterClear + ")";
 
             info = "sha256=match sparseSupported=" + sparseSupported;
+            return null;
+        }
+
+        private static string RunVerifyingAnimationTest()
+        {
+            // 1. Animated dots cadence
+            if (VerifyingAnimation.GetDots(0.0) != ".")
+                return "GetDots(0.0) expected '.'";
+            if (VerifyingAnimation.GetDots(0.45) != "..")
+                return "GetDots(0.45) expected '..'";
+            if (VerifyingAnimation.GetDots(0.85) != "...")
+                return "GetDots(0.85) expected '...'";
+            if (VerifyingAnimation.GetDots(1.25) != ".")
+                return "GetDots(1.25) expected '.'";
+
+            // 2. Theme status accent for Verifying
+            if (DarkTheme.GetStatusAccentColor("Verifying").ToArgb() != DarkTheme.AccentPurple.ToArgb())
+                return "GetStatusAccentColor('Verifying') did not return AccentPurple";
+            if (DarkTheme.GetStatusAccentColor("Verifying file integrity...").ToArgb() != DarkTheme.AccentPurple.ToArgb())
+                return "GetStatusAccentColor('Verifying file integrity...') did not return AccentPurple";
+
+            // 3. ProgressPercent when TotalBytes == 0 and Status == Verifying
+            DownloadItem zeroItem = new DownloadItem { Status = "Verifying", TotalBytes = 0, DownloadedBytes = 0 };
+            if (Math.Abs(zeroItem.ProgressPercent - 100.0) > 0.01)
+                return "ProgressPercent for 0-byte Verifying item expected 100.0, got " + zeroItem.ProgressPercent;
+
+            // 4. Shimmer movement across two timestamps and non-green gradient fill
+            using (Bitmap bmp1 = new Bitmap(200, 14))
+            using (Bitmap bmp2 = new Bitmap(200, 14))
+            {
+                using (Graphics g1 = Graphics.FromImage(bmp1))
+                {
+                    g1.Clear(DarkTheme.BgCanvas);
+                    VerifyingAnimation.PaintVerifyingMeter(g1, new RectangleF(1f, 1f, 198f, 12f), 0.10, DarkTheme.BorderSubtle);
+                }
+                using (Graphics g2 = Graphics.FromImage(bmp2))
+                {
+                    g2.Clear(DarkTheme.BgCanvas);
+                    VerifyingAnimation.PaintVerifyingMeter(g2, new RectangleF(1f, 1f, 198f, 12f), 0.50, DarkTheme.BorderSubtle);
+                }
+
+                int diffPixels = 0;
+                for (int x = 6; x < 194; x++)
+                {
+                    Color c1 = bmp1.GetPixel(x, 7);
+                    Color c2 = bmp2.GetPixel(x, 7);
+                    if (c1.ToArgb() != c2.ToArgb()) diffPixels++;
+                    if (c1.R == DarkTheme.AccentSuccess.R && c1.G == DarkTheme.AccentSuccess.G && c1.B == DarkTheme.AccentSuccess.B)
+                        return "PaintVerifyingMeter painted solid AccentSuccess instead of cyan-purple shimmer";
+                }
+                if (diffPixels < 10)
+                    return "Shimmer band did not move noticeably between t=0.10 and t=0.50 (diffPixels=" + diffPixels + ")";
+            }
+
+            // 5. STA WinForms controls: MeterRule, SegmentVisualizerPanel, BufferedListView, DownloadProgressForm
+            string staErr = null;
+            string tempFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "verify_test.bin");
+            File.WriteAllBytes(tempFile, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+
+            Thread sta = new Thread(() =>
+            {
+                try
+                {
+                    using (MeterRule meter = new MeterRule { Width = 200, Height = 14, Value = 100.0, IsVerifying = true })
+                    using (Bitmap mb1 = new Bitmap(200, 14))
+                    using (Bitmap mb2 = new Bitmap(200, 14))
+                    {
+                        meter.DrawToBitmap(mb1, new Rectangle(0, 0, 200, 14));
+                        Color midVer = mb1.GetPixel(100, 7);
+                        if (midVer.R == DarkTheme.AccentSuccess.R && midVer.G == DarkTheme.AccentSuccess.G && midVer.B == DarkTheme.AccentSuccess.B)
+                        {
+                            staErr = "MeterRule with IsVerifying=true painted green AccentSuccess";
+                            return;
+                        }
+
+                        meter.IsVerifying = false;
+                        meter.DrawToBitmap(mb2, new Rectangle(0, 0, 200, 14));
+                        Color midDone = mb2.GetPixel(100, 7);
+                        if (midDone.R != DarkTheme.AccentSuccess.R || midDone.G != DarkTheme.AccentSuccess.G || midDone.B != DarkTheme.AccentSuccess.B)
+                        {
+                            staErr = "MeterRule with IsVerifying=false at 100% did not restore AccentSuccess";
+                            return;
+                        }
+                    }
+
+                    DownloadItem segItem = new DownloadItem
+                    {
+                        Url = "http://127.0.0.1/verify_test.bin",
+                        FileName = "verify_test.bin",
+                        SavePath = tempFile,
+                        TotalBytes = 8,
+                        DownloadedBytes = 8,
+                        MaxConnections = 4,
+                        Status = "Verifying"
+                    };
+                    segItem.Segments.Add(new SegmentState { Id = 1, StartByte = 0, CurrentByte = 4, EndByte = 3, Status = "Completed" });
+                    segItem.Segments.Add(new SegmentState { Id = 2, StartByte = 4, CurrentByte = 8, EndByte = 7, Status = "Completed" });
+
+                    using (SegmentVisualizerPanel segPanel = new SegmentVisualizerPanel { Width = 180, Height = 14 })
+                    using (Bitmap segBmp = new Bitmap(180, 14))
+                    {
+                        segPanel.SetItem(segItem);
+                        segPanel.DrawToBitmap(segBmp, new Rectangle(0, 0, 180, 14));
+                    }
+
+                    using (BufferedListView lv = new BufferedListView { Width = 760, Height = 120 })
+                    using (Bitmap lvBmp = new Bitmap(760, 120))
+                    {
+                        lv.Columns.Add("Name", 180);
+                        lv.Columns.Add("Size", 90);
+                        lv.Columns.Add("Status", 110);
+                        lv.Columns.Add("Progress", 110);
+                        lv.Columns.Add("Speed", 80);
+                        lv.Columns.Add("Time Left", 90);
+                        lv.Columns.Add("Parts", 50);
+                        lv.Columns.Add("Added", 80);
+                        DarkTheme.ConfigureDarkListView(lv, 3);
+                        LVItem row = new LVItem("verify_test.bin");
+                        row.Tag = segItem;
+                        LVSubItemHelper.AddSubItem(row, "8 B / 8 B");
+                        LVSubItemHelper.AddSubItem(row, "Verifying");
+                        LVSubItemHelper.AddSubItem(row, "100.0%");
+                        LVSubItemHelper.AddSubItem(row, "-");
+                        LVSubItemHelper.AddSubItem(row, "Checking...");
+                        LVSubItemHelper.AddSubItem(row, "2/4");
+                        LVSubItemHelper.AddSubItem(row, "Just now");
+                        lv.Items.Add(row);
+                        lv.DrawToBitmap(lvBmp, new Rectangle(0, 0, 760, 120));
+                    }
+
+                    using (DownloadProgressForm frm = new DownloadProgressForm(segItem, null))
+                    {
+                        frm.StartPosition = FormStartPosition.Manual;
+                        frm.Location = new Point(-3600, -3600);
+                        frm.ShowInTaskbar = false;
+                        frm.Show();
+                        Application.DoEvents();
+
+                        if (frm.Text != "Verifying - verify_test.bin")
+                        {
+                            staErr = "Unexpected Verifying form title: " + frm.Text;
+                            return;
+                        }
+
+                        List<Control> controls = new List<Control>();
+                        CollectAllControls(frm, controls);
+
+                        RoundedButton btnPause = null;
+                        RoundedButton btnOpenFile = null;
+                        Label lblStatus = null;
+                        Label lblSpeed = null;
+                        Control verifyBanner = null;
+
+                        for (int i = 0; i < controls.Count; i++)
+                        {
+                            Control c = controls[i];
+                            if (!c.Visible) continue;
+                            if (c is RoundedButton)
+                            {
+                                if (c.Text == "Pause") btnPause = (RoundedButton)c;
+                                else if (c.Text == "Open file") btnOpenFile = (RoundedButton)c;
+                            }
+                            else if (c is Label)
+                            {
+                                if (c.Text != null && c.Text.StartsWith("Verifying file integrity")) lblStatus = (Label)c;
+                                else if (c.Text == "Checking integrity...") lblSpeed = (Label)c;
+                            }
+                            else if (c.GetType().Name == "VerifyingNoticeBanner")
+                            {
+                                verifyBanner = c;
+                            }
+                        }
+
+                        if (btnPause == null || btnPause.Enabled)
+                        {
+                            staErr = "Pause button missing or still enabled during Verifying";
+                            return;
+                        }
+                        if (btnOpenFile == null || btnOpenFile.Enabled)
+                        {
+                            staErr = "Open file button missing or still enabled during Verifying";
+                            return;
+                        }
+                        if (lblStatus == null || lblStatus.ForeColor.ToArgb() != DarkTheme.AccentPurple.ToArgb())
+                        {
+                            staErr = "Verifying status label missing or wrong color";
+                            return;
+                        }
+                        if (lblSpeed == null || lblSpeed.ForeColor.ToArgb() != DarkTheme.AccentPurple.ToArgb())
+                        {
+                            staErr = "Checking integrity speed label missing or wrong color";
+                            return;
+                        }
+                        if (verifyBanner == null || !verifyBanner.Visible)
+                        {
+                            staErr = "VerifyingNoticeBanner missing or hidden during Verifying";
+                            return;
+                        }
+
+                        System.Reflection.PropertyInfo msgProp = verifyBanner.GetType().GetProperty("MessageText");
+                        string msg1 = msgProp != null ? (msgProp.GetValue(verifyBanner, null) as string) : "";
+                        if (msg1 != "Download reached 100%. Flushing to disk and verifying file integrity (SHA-256)...")
+                        {
+                            staErr = "Unexpected SHA-256 verifying banner text: " + msg1;
+                            return;
+                        }
+
+                        segItem.ExpectedHash = "sha256:abcd";
+                        frm.RefreshStats();
+                        string msg2 = msgProp != null ? (msgProp.GetValue(verifyBanner, null) as string) : "";
+                        if (msg2 != "Download reached 100%. Flushing to disk and verifying checksum...")
+                        {
+                            staErr = "Unexpected checksum verifying banner text: " + msg2;
+                            return;
+                        }
+
+                        segItem.Status = "Completed";
+                        frm.RefreshStats();
+                        Application.DoEvents();
+                        if (!frm.IsCompletedView)
+                        {
+                            staErr = "DownloadProgressForm did not switch to Completed view after Verifying finished";
+                            return;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    staErr = ex.ToString();
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join(30000);
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            if (staErr != null) return staErr;
+
+            // 6. Web dashboard HTML verifying CSS & animation
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int dashPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+
+            using (LocalApiServer api = new LocalApiServer(dashPort, p => { }, () => new { ok = true }, (id, act) => { }))
+            {
+                api.Start();
+                using (WebClient wc = new WebClient())
+                {
+                    string html = wc.DownloadString("http://127.0.0.1:" + dashPort + "/dashboard");
+                    if (html.IndexOf(".prog-fill.verifying", StringComparison.Ordinal) < 0 ||
+                        html.IndexOf("@keyframes verifyPulse", StringComparison.Ordinal) < 0 ||
+                        html.IndexOf(".status-pill.verifying", StringComparison.Ordinal) < 0)
+                    {
+                        return "Web dashboard HTML missing verifying CSS/animation rules";
+                    }
+                }
+            }
+
             return null;
         }
     }

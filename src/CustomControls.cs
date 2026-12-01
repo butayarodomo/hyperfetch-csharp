@@ -262,11 +262,105 @@ namespace HyperFetch
     }
 
     /// <summary>
+    /// Shared animation helper for the Verifying phase (matching Rust widgets::verifying_dots / verifying_meter).
+    /// </summary>
+    public static class VerifyingAnimation
+    {
+        public const int FrameIntervalMs = 40;
+        private static readonly Stopwatch _clock = Stopwatch.StartNew();
+
+        public static double ElapsedSeconds
+        {
+            get { return _clock.Elapsed.TotalSeconds; }
+        }
+
+        public static string GetDots()
+        {
+            return GetDots(ElapsedSeconds);
+        }
+
+        public static string GetDots(double timeSecs)
+        {
+            double t = timeSecs > 0.0 ? timeSecs : 0.0;
+            int step = ((int)(t * 2.5)) % 3;
+            if (step == 0) return ".";
+            if (step == 1) return "..";
+            return "...";
+        }
+
+        public static float ComputePhase(double timeSecs)
+        {
+            double scaled = (timeSecs > 0.0 ? timeSecs : 0.0) * 0.85;
+            return (float)(scaled - Math.Floor(scaled));
+        }
+
+        public static void PaintShimmerOverlay(Graphics g, RectangleF rect, float radius, double timeSecs)
+        {
+            if (rect.Width <= 4f || rect.Height <= 2f) return;
+
+            float phase = ComputePhase(timeSecs);
+            float bandW = Math.Max(18f, rect.Width * 0.28f);
+            float bandX = rect.X - bandW + phase * (rect.Width + bandW);
+            RectangleF bandRect = new RectangleF(bandX, rect.Y, bandW, rect.Height);
+
+            float innerW = bandW * 0.45f;
+            RectangleF innerRect = new RectangleF(bandX + (bandW - innerW) * 0.5f, rect.Y, innerW, rect.Height);
+
+            using (GraphicsPath bandPath = DarkTheme.CreateRoundRect(bandRect, radius))
+            using (SolidBrush bandBrush = new SolidBrush(Color.FromArgb(55, 255, 255, 255)))
+            {
+                g.FillPath(bandBrush, bandPath);
+            }
+
+            using (GraphicsPath innerPath = DarkTheme.CreateRoundRect(innerRect, radius))
+            using (SolidBrush innerBrush = new SolidBrush(Color.FromArgb(100, 255, 255, 255)))
+            {
+                g.FillPath(innerBrush, innerPath);
+            }
+        }
+
+        public static void PaintVerifyingMeter(Graphics g, RectangleF rect, double timeSecs, Color? borderColor)
+        {
+            if (rect.Width <= 1f || rect.Height <= 1f) return;
+
+            float radius = rect.Height * 0.5f;
+            using (GraphicsPath trackPath = DarkTheme.CreateRoundRect(rect, radius))
+            {
+                using (LinearGradientBrush grad = DarkTheme.CreateAccentGradientBrush(rect))
+                {
+                    g.FillPath(grad, trackPath);
+                }
+
+                GraphicsState saved = g.Save();
+                try
+                {
+                    g.SetClip(trackPath, CombineMode.Intersect);
+                    PaintShimmerOverlay(g, rect, radius, timeSecs);
+                }
+                finally
+                {
+                    g.Restore(saved);
+                }
+
+                if (borderColor.HasValue)
+                {
+                    using (Pen borderPen = new Pen(borderColor.Value, 1f))
+                    {
+                        g.DrawPath(borderPen, trackPath);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Pill progress bar with cyan-to-purple gradient fill and 8-bit anti-aliased caps.
     /// </summary>
     public class MeterRule : Control
     {
         private double _value;
+        private bool _isVerifying;
+        private System.Windows.Forms.Timer _animTimer;
 
         public double Value
         {
@@ -280,6 +374,18 @@ namespace HyperFetch
             }
         }
 
+        public bool IsVerifying
+        {
+            get { return _isVerifying; }
+            set
+            {
+                if (_isVerifying == value) return;
+                _isVerifying = value;
+                UpdateAnimTimer();
+                this.Invalidate();
+            }
+        }
+
         public MeterRule()
         {
             this.SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
@@ -287,6 +393,55 @@ namespace HyperFetch
             this.DoubleBuffered = true;
             this.Height = 14;
             this.BackColor = DarkTheme.BgCanvas;
+        }
+
+        private void UpdateAnimTimer()
+        {
+            bool shouldRun = _isVerifying && this.Visible && !this.IsDisposed;
+            if (shouldRun)
+            {
+                if (_animTimer == null)
+                {
+                    _animTimer = new System.Windows.Forms.Timer();
+                    _animTimer.Interval = VerifyingAnimation.FrameIntervalMs;
+                    _animTimer.Tick += (s, e) =>
+                    {
+                        if (!this.IsDisposed && _isVerifying && this.Visible)
+                        {
+                            this.Invalidate();
+                        }
+                        else if (_animTimer != null)
+                        {
+                            _animTimer.Stop();
+                        }
+                    };
+                }
+                if (!_animTimer.Enabled)
+                {
+                    _animTimer.Start();
+                }
+            }
+            else if (_animTimer != null && _animTimer.Enabled)
+            {
+                _animTimer.Stop();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateAnimTimer();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+                _animTimer = null;
+            }
+            base.Dispose(disposing);
         }
 
         protected override void OnPaintBackground(PaintEventArgs pevent) { }
@@ -307,6 +462,12 @@ namespace HyperFetch
             float w = Math.Max(8f, this.ClientSize.Width - 2f);
             float radius = h * 0.5f;
             RectangleF bar = new RectangleF(1f, 1f, w, h);
+
+            if (_isVerifying)
+            {
+                VerifyingAnimation.PaintVerifyingMeter(g, bar, VerifyingAnimation.ElapsedSeconds, DarkTheme.BorderSubtle);
+                return;
+            }
 
             using (GraphicsPath trackPath = DarkTheme.CreateRoundRect(bar, radius))
             using (SolidBrush trackBrush = new SolidBrush(DarkTheme.BgElevated))
@@ -352,6 +513,7 @@ namespace HyperFetch
         private long _lastBucket = -1;
         private int _lastSegCount = -1;
         private int _lastActiveCount = -1;
+        private System.Windows.Forms.Timer _animTimer;
 
         private Bitmap _cachedStripBmp;
         private int _cachedStripW;
@@ -376,12 +538,64 @@ namespace HyperFetch
             this.BackColor = DarkTheme.BgSurface;
         }
 
+        private bool IsItemVerifying()
+        {
+            return _item != null && string.Equals(_item.Status, "Verifying", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void UpdateAnimTimer()
+        {
+            bool shouldRun = IsItemVerifying() && this.Visible && !this.IsDisposed;
+            if (shouldRun)
+            {
+                if (_animTimer == null)
+                {
+                    _animTimer = new System.Windows.Forms.Timer();
+                    _animTimer.Interval = VerifyingAnimation.FrameIntervalMs;
+                    _animTimer.Tick += (s, e) =>
+                    {
+                        if (!this.IsDisposed && this.Visible && IsItemVerifying())
+                        {
+                            this.Invalidate();
+                        }
+                        else if (_animTimer != null)
+                        {
+                            _animTimer.Stop();
+                        }
+                    };
+                }
+                if (!_animTimer.Enabled)
+                {
+                    _animTimer.Start();
+                }
+            }
+            else if (_animTimer != null && _animTimer.Enabled)
+            {
+                _animTimer.Stop();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateAnimTimer();
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _cachedStripBmp != null)
+            if (disposing)
             {
-                _cachedStripBmp.Dispose();
-                _cachedStripBmp = null;
+                if (_animTimer != null)
+                {
+                    _animTimer.Stop();
+                    _animTimer.Dispose();
+                    _animTimer = null;
+                }
+                if (_cachedStripBmp != null)
+                {
+                    _cachedStripBmp.Dispose();
+                    _cachedStripBmp = null;
+                }
             }
             base.Dispose(disposing);
         }
@@ -418,6 +632,7 @@ namespace HyperFetch
 
             bool sameRef = object.ReferenceEquals(_item, item);
             _item = item;
+            UpdateAnimTimer();
             if (sameRef &&
                 status == _lastStatus &&
                 bucket == _lastBucket &&
@@ -443,8 +658,10 @@ namespace HyperFetch
             int curActiveCount;
             ExtractState(_item, out curStatus, out curBucket, out curSegCount, out curActiveCount);
             bool light = DarkTheme.IsLightMode;
+            bool isVerifying = IsItemVerifying();
 
-            if (_cachedStripBmp != null &&
+            if (!isVerifying &&
+                _cachedStripBmp != null &&
                 _cachedStripW == bw &&
                 _cachedStripH == bh &&
                 _cachedStripLight == light &&
@@ -465,6 +682,39 @@ namespace HyperFetch
             if (_cachedStripBmp == null)
             {
                 _cachedStripBmp = new Bitmap(bw, bh);
+            }
+
+            if (isVerifying)
+            {
+                using (Graphics sg = Graphics.FromImage(_cachedStripBmp))
+                {
+                    sg.SmoothingMode = SmoothingMode.HighQuality;
+                    sg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    RectangleF fullRect = new RectangleF(0f, 0f, bw, bh);
+                    using (LinearGradientBrush grad = DarkTheme.CreateAccentGradientBrush(fullRect))
+                    {
+                        sg.FillRectangle(grad, fullRect);
+                    }
+                    VerifyingAnimation.PaintShimmerOverlay(sg, fullRect, bh * 0.5f, VerifyingAnimation.ElapsedSeconds);
+
+                    List<SegmentState> snapshot = DarkTheme.SnapshotSegments(_item);
+                    int parts = Math.Max(snapshot.Count, Math.Max(1, _item.MaxConnections));
+                    using (Pen splitPen = new Pen(DarkTheme.BgCanvas, 1f))
+                    {
+                        for (int i = 1; i < parts; i++)
+                        {
+                            float x = bw * ((float)i / (float)parts);
+                            sg.DrawLine(splitPen, x, 1f, x, Math.Max(1f, bh - 1f));
+                        }
+                    }
+                }
+
+                _cachedStripW = bw;
+                _cachedStripH = bh;
+                _cachedStripLight = light;
+                _cachedStripItem = _item;
+                _cachedStripStatus = null;
+                return _cachedStripBmp;
             }
 
             using (Graphics sg = Graphics.FromImage(_cachedStripBmp))
@@ -527,6 +777,7 @@ namespace HyperFetch
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            UpdateAnimTimer();
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.HighQuality;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -700,6 +951,7 @@ namespace HyperFetch
         private long _lastClickTickMs = -10000;
         private readonly Stopwatch _clickClock = Stopwatch.StartNew();
         private readonly ToolTip _tip = new ToolTip();
+        private System.Windows.Forms.Timer _verifyingAnimTimer;
         private string _tipText = "";
         private int _tipMeasRow = -1;
         private int _tipMeasCol = -1;
@@ -764,8 +1016,82 @@ namespace HyperFetch
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) _tip.Dispose();
+            if (disposing)
+            {
+                if (_verifyingAnimTimer != null)
+                {
+                    _verifyingAnimTimer.Stop();
+                    _verifyingAnimTimer.Dispose();
+                    _verifyingAnimTimer = null;
+                }
+                _tip.Dispose();
+            }
             base.Dispose(disposing);
+        }
+
+        private static bool IsRowVerifying(LVItem item)
+        {
+            if (item == null) return false;
+            DownloadItem d = item.Tag as DownloadItem;
+            if (d != null) return string.Equals(d.Status, "Verifying", StringComparison.OrdinalIgnoreCase);
+            return item.SubItems.Count > 2 &&
+                (item.SubItems[2].Text ?? "").Trim().StartsWith("Verifying", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool HasVerifyingRow()
+        {
+            if (ProgressColumnIndex < 0) return false;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (IsRowVerifying(Items[i])) return true;
+            }
+            return false;
+        }
+
+        private void SyncVerifyingTimer(bool anyVerifying)
+        {
+            bool shouldRun = anyVerifying && this.Visible && !this.IsDisposed;
+            if (shouldRun)
+            {
+                if (_verifyingAnimTimer == null)
+                {
+                    _verifyingAnimTimer = new System.Windows.Forms.Timer();
+                    _verifyingAnimTimer.Interval = VerifyingAnimation.FrameIntervalMs;
+                    _verifyingAnimTimer.Tick += (s, e) =>
+                    {
+                        if (!this.IsDisposed && this.Visible && HasVerifyingRow())
+                        {
+                            this.Invalidate();
+                        }
+                        else if (_verifyingAnimTimer != null)
+                        {
+                            _verifyingAnimTimer.Stop();
+                        }
+                    };
+                }
+                if (!_verifyingAnimTimer.Enabled)
+                {
+                    _verifyingAnimTimer.Start();
+                }
+            }
+            else if (_verifyingAnimTimer != null && _verifyingAnimTimer.Enabled)
+            {
+                _verifyingAnimTimer.Stop();
+            }
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!this.Visible)
+            {
+                if (_verifyingAnimTimer != null && _verifyingAnimTimer.Enabled)
+                    _verifyingAnimTimer.Stop();
+            }
+            else if (HasVerifyingRow())
+            {
+                SyncVerifyingTimer(true);
+            }
         }
 
         public void BeginUpdate()
@@ -1132,6 +1458,8 @@ namespace HyperFetch
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
             bool isMainTable = ProgressColumnIndex >= 0;
+            double timeSecs = VerifyingAnimation.ElapsedSeconds;
+            bool anyVerifying = false;
             Color bgCol = isMainTable ? DarkTheme.BgCanvas : DarkTheme.BgSurface;
             using (SolidBrush bg = new SolidBrush(bgCol))
             {
@@ -1174,6 +1502,7 @@ namespace HyperFetch
                         if (rowY + RowHeight <= HeaderHeight || rowY >= this.ClientSize.Height) continue;
 
                         LVItem item = Items[r];
+                        if (isMainTable && IsRowVerifying(item)) anyVerifying = true;
                         bool isSel = item.Selected;
                         bool isHov = !isSel && (r == _hoveredRow);
 
@@ -1222,11 +1551,11 @@ namespace HyperFetch
                             }
                             else if (c == ProgressColumnIndex)
                             {
-                                PaintProgressCell(g, cell, item, cellText);
+                                PaintProgressCell(g, cell, item, cellText, timeSecs);
                             }
                             else if (c == statusCol)
                             {
-                                PaintStatusCell(g, cell, cellText);
+                                PaintStatusCell(g, cell, item, cellText, timeSecs);
                             }
                             else
                             {
@@ -1234,7 +1563,9 @@ namespace HyperFetch
                                     ? DarkTheme.TextPrimary
                                     : (isMainTable && c == 4 && !string.IsNullOrEmpty(cellText) && cellText != "-"
                                         ? DarkTheme.AccentCyan
-                                        : ((c == 7 || cellText == "-") ? DarkTheme.TextMuted : DarkTheme.TextSecondary));
+                                        : (isMainTable && c == 5 && (IsRowVerifying(item) || string.Equals(cellText, "Checking...", StringComparison.OrdinalIgnoreCase))
+                                            ? DarkTheme.AccentPurple
+                                            : ((c == 7 || cellText == "-") ? DarkTheme.TextMuted : DarkTheme.TextSecondary)));
                                 Font cellFont = c == 0 ? DarkTheme.PaintFontRow : DarkTheme.PaintFontMetric;
                                 Rectangle textBounds = new Rectangle(cell.X + 10, cell.Y, Math.Max(0, cell.Width - 14), cell.Height);
                                 TextRenderer.DrawText(g, cellText, cellFont, textBounds, fg,
@@ -1322,6 +1653,8 @@ namespace HyperFetch
                     g.FillPath(tb, tp);
                 }
             }
+
+            SyncVerifyingTimer(anyVerifying);
         }
 
         private static string FormatFriendlyCategory(string cat)
@@ -1397,7 +1730,7 @@ namespace HyperFetch
             }
         }
 
-        private static void PaintProgressCell(Graphics g, Rectangle cell, LVItem item, string cellText)
+        private static void PaintProgressCell(Graphics g, Rectangle cell, LVItem item, string cellText, double timeSecs)
         {
             g.SmoothingMode = SmoothingMode.HighQuality;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -1418,11 +1751,13 @@ namespace HyperFetch
             }
             pct = Math.Max(0.0, Math.Min(100.0, pct));
 
-            bool isDone = status.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) || pct >= 99.9;
-            bool isPaused = status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase);
+            bool isVerifying = status.Trim().StartsWith("Verifying", StringComparison.OrdinalIgnoreCase);
+            bool isDone = !isVerifying && (status.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) || pct >= 99.9);
+            bool isPaused = !isVerifying && status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase);
 
             string labelText = string.Format("{0:0.0}%", pct);
-            if (isDone) labelText = "100%";
+            if (isVerifying) labelText = "100.0%";
+            else if (isDone) labelText = "100%";
             else if (isPaused) labelText = string.Format("{0:0.0}% Paused", pct);
 
             Rectangle textRect = new Rectangle(cell.X + 10, cell.Y + 4, Math.Max(0, cell.Width - 20), 19);
@@ -1431,6 +1766,12 @@ namespace HyperFetch
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
 
             RectangleF track = new RectangleF(cell.X + 10f, cell.Y + cell.Height - 13f, Math.Max(16f, cell.Width - 22f), 6f);
+            if (isVerifying)
+            {
+                VerifyingAnimation.PaintVerifyingMeter(g, track, timeSecs, null);
+                return;
+            }
+
             using (GraphicsPath trackPath = DarkTheme.CreateRoundRect(track, 3f))
             using (SolidBrush trackBrush = new SolidBrush(DarkTheme.BgElevated))
             {
@@ -1469,13 +1810,17 @@ namespace HyperFetch
             }
         }
 
-        private static void PaintStatusCell(Graphics g, Rectangle cell, string st)
+        private static void PaintStatusCell(Graphics g, Rectangle cell, LVItem item, string st, double timeSecs)
         {
             string safe = st ?? "";
-            string display = safe.Equals("Completed", StringComparison.OrdinalIgnoreCase) ? "Finished" : safe;
+            bool isVerifying = IsRowVerifying(item) || safe.Trim().StartsWith("Verifying", StringComparison.OrdinalIgnoreCase);
+            string display = isVerifying
+                ? ("Verifying" + VerifyingAnimation.GetDots(timeSecs))
+                : (safe.Equals("Completed", StringComparison.OrdinalIgnoreCase) ? "Finished" : safe);
             Color state = DarkTheme.TextSecondary;
 
-            if (safe.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) || safe.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.TextSecondary;
+            if (isVerifying) state = DarkTheme.AccentPurple;
+            else if (safe.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) || safe.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.TextSecondary;
             else if (safe.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) || safe.StartsWith("Receiving", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentOnSurface;
             else if (safe.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentOnSurface;
             else if (safe.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentPaused;

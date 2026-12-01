@@ -1,6 +1,6 @@
 # Hyperfetch (C# / .NET Framework 4.x)
 
-Hyperfetch v1.2.0 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
+Hyperfetch v1.2.6 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
 
 ## Features
 
