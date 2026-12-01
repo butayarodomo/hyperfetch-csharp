@@ -6,8 +6,8 @@ const HEADER_CACHE_TTL_MS = 90000;
 const MAX_CAPTURED_IDS = 250;
 
 const DEFAULT_EXTENSIONS = [
-  "3gp", "7z", "aac", "ace", "aif", "apk", "arj", "asf", "avi", "bin",
-  "bz2", "dmg", "doc", "docx", "exe", "flac", "flv", "gz", "gzip", "img",
+  "00*", "3gp", "7z", "aac", "ace", "aif", "apk", "arj", "asf", "avi", "bin",
+  "bz2", "dat", "dmg", "doc", "docx", "exe", "flac", "flv", "gz", "gzip", "img",
   "iso", "lzh", "m4a", "m4v", "mkv", "mov", "mp3", "mp4", "mpa", "mpe",
   "mpeg", "mpg", "msi", "msu", "ogg", "ogv", "pdf", "plj", "pps", "ppt",
   "pptx", "qt", "r0*", "r1*", "ra", "rar", "rm", "rmvb", "sea", "sit",
@@ -25,11 +25,15 @@ const DEFAULT_EXCLUDED_HOSTS = [
 const MIME_EXT_MAP = {
   "application/zip": "zip",
   "application/x-zip-compressed": "zip",
+  "application/x-rar": "rar",
   "application/x-rar-compressed": "rar",
   "application/vnd.rar": "rar",
+  "application/x-compressed": "rar",
   "application/x-7z-compressed": "7z",
   "application/pdf": "pdf",
   "application/x-msdownload": "exe",
+  "application/x-ms-dos-executable": "exe",
+  "application/x-dosexec": "exe",
   "application/vnd.microsoft.portable-executable": "exe",
   "application/x-msi": "msi",
   "application/vnd.android.package-archive": "apk",
@@ -48,6 +52,11 @@ const MIME_EXT_MAP = {
   "audio/flac": "flac",
   "audio/mp4": "m4a"
 };
+
+const NON_BINARY_WEB_EXTENSIONS = new Set([
+  "html", "htm", "xhtml", "txt", "csv", "json", "xml", "js", "css",
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp"
+]);
 
 const CAPTURED_HEADER_NAMES = new Set([
   "referer",
@@ -323,23 +332,38 @@ function extractExtensionFromQuery(urlStr) {
   return "";
 }
 
-function inferExtension(downloadItem, primaryUrl, altUrl) {
-  const fromName = extractExtension(downloadItem && downloadItem.filename ? downloadItem.filename : "");
-  if (fromName) return fromName;
+function inferCandidateExtensions(downloadItem, primaryUrl, altUrl) {
+  const candidates = [];
+  const add = (ext) => {
+    if (ext && candidates.indexOf(ext) === -1) candidates.push(ext);
+  };
 
-  const fromPrimary = extractExtension(primaryUrl);
-  if (fromPrimary) return fromPrimary;
-
-  const fromAlt = extractExtension(altUrl);
-  if (fromAlt) return fromAlt;
-
-  const fromQuery = extractExtensionFromQuery(primaryUrl) || extractExtensionFromQuery(altUrl);
-  if (fromQuery) return fromQuery;
+  add(extractExtension(downloadItem && downloadItem.filename ? downloadItem.filename : ""));
+  add(extractExtension(primaryUrl));
+  add(extractExtension(altUrl));
+  add(extractExtensionFromQuery(primaryUrl));
+  add(extractExtensionFromQuery(altUrl));
 
   const rawMime = downloadItem && downloadItem.mime ? String(downloadItem.mime).split(";")[0].trim().toLowerCase() : "";
-  if (rawMime && MIME_EXT_MAP[rawMime]) return MIME_EXT_MAP[rawMime];
+  if (rawMime && MIME_EXT_MAP[rawMime]) add(MIME_EXT_MAP[rawMime]);
 
-  return "";
+  return candidates;
+}
+
+function shouldCaptureDownload(downloadItem, primaryUrl, altUrl, allowedPatterns) {
+  const candidates = inferCandidateExtensions(downloadItem, primaryUrl, altUrl);
+  for (const ext of candidates) {
+    if (isAllowedExtension(ext, allowedPatterns)) return true;
+  }
+
+  const rawMime = downloadItem && downloadItem.mime ? String(downloadItem.mime).split(";")[0].trim().toLowerCase() : "";
+  const totalBytes = downloadItem && typeof downloadItem.totalBytes === "number" ? downloadItem.totalBytes : 0;
+  if (totalBytes >= 10 * 1024 * 1024 && rawMime === "application/octet-stream") {
+    const hasWebExt = candidates.some((ext) => NON_BINARY_WEB_EXTENSIONS.has(ext));
+    if (!hasWebExt) return true;
+  }
+
+  return false;
 }
 
 function matchesExtensionPattern(ext, pattern) {
@@ -592,8 +616,7 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
       }
 
       const candidateName = downloadItem.filename || "";
-      const ext = inferExtension(downloadItem, primaryUrl, altUrl);
-      if (!isAllowedExtension(ext, settings.extensions || DEFAULT_EXTENSIONS)) {
+      if (!shouldCaptureDownload(downloadItem, primaryUrl, altUrl, settings.extensions || DEFAULT_EXTENSIONS)) {
         safeSuggest();
         return;
       }

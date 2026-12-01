@@ -3503,6 +3503,9 @@ namespace HyperFetchTests
                 bgSrc.IndexOf("httpError", StringComparison.Ordinal) < 0 ||
                 bgSrc.IndexOf("nativeError", StringComparison.Ordinal) < 0)
                 return "background.js missing probeLocalPing or parallel status diagnostics";
+            if (bgSrc.IndexOf("application/x-rar", StringComparison.Ordinal) < 0 ||
+                bgSrc.IndexOf("inferCandidateExtensions", StringComparison.Ordinal) < 0)
+                return "background.js missing application/x-rar MIME or multi-candidate extension capture";
 
             string popupSrc = File.ReadAllText(Path.Combine(extDir, "popup.js"), Encoding.UTF8);
             if (popupSrc.IndexOf("sendCheckStatusWithRetry", StringComparison.Ordinal) < 0 ||

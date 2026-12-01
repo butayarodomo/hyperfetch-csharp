@@ -21,7 +21,7 @@ namespace HyperFetch
 
         private static readonly HashSet<string> BinaryNonHtmlExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin",
+            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin", ".dat",
             ".mkv", ".mp4", ".avi", ".mov", ".mp3", ".flac", ".pdf",
             ".gz", ".gzip", ".tar", ".bz2", ".xz", ".zst", ".apk", ".dmg", ".cab", ".dll", ".sys"
         };
@@ -780,7 +780,7 @@ namespace HyperFetch
             ShowProgressDialogOnCapture = true;
             ShowCompletionPopup = true;
             AskBeforeCapture = true;
-            CapturedExtensions = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 DMG DOC DOCX EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP ZST";
+            CapturedExtensions = "00* 3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 DAT DMG DOC DOCX EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP ZST";
             ExcludedHosts = "web.telegram.org webk.telegram.org webz.telegram.org web.whatsapp.com";
             SpeedLimitKbps = 0;
             ThemeMode = "Dark";

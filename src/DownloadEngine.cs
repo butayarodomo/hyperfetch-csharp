@@ -654,7 +654,7 @@ namespace HyperFetch
 
         private static readonly HashSet<string> BinaryNonHtmlExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin",
+            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin", ".dat",
             ".mkv", ".mp4", ".avi", ".mov", ".mp3", ".flac", ".pdf",
             ".gz", ".gzip", ".tar", ".bz2", ".xz", ".zst", ".apk", ".dmg", ".cab", ".dll", ".sys"
         };
