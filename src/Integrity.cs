@@ -333,14 +333,28 @@ namespace HyperFetch
             return FormatUtils.ToHex(value);
         }
 
+        private static HashAlgorithm CreateFastSha256()
+        {
+            try { return new SHA256Cng(); } catch { }
+            try { return new SHA256CryptoServiceProvider(); } catch { }
+            return SHA256.Create();
+        }
+
         private static HashAlgorithm CreateHashAlgorithm(HashAlgorithmKind algo)
         {
             switch (algo)
             {
-                case HashAlgorithmKind.Md5: return MD5.Create();
-                case HashAlgorithmKind.Sha1: return SHA1.Create();
-                case HashAlgorithmKind.Sha512: return SHA512.Create();
-                default: return SHA256.Create();
+                case HashAlgorithmKind.Md5:
+                    try { return new MD5CryptoServiceProvider(); } catch { }
+                    return MD5.Create();
+                case HashAlgorithmKind.Sha1:
+                    try { return new SHA1CryptoServiceProvider(); } catch { }
+                    return SHA1.Create();
+                case HashAlgorithmKind.Sha512:
+                    try { return new SHA512CryptoServiceProvider(); } catch { }
+                    return SHA512.Create();
+                default:
+                    return CreateFastSha256();
             }
         }
 
@@ -459,7 +473,7 @@ namespace HyperFetch
             try
             {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20, FileOptions.SequentialScan))
-                using (SHA256 sha256 = SHA256.Create())
+                using (HashAlgorithm sha256 = CreateFastSha256())
                 {
                     bool needSecondAlgo = hasExpected && expected.Algo != HashAlgorithmKind.Sha256;
                     bool needCrc = needSecondAlgo && expected.Algo == HashAlgorithmKind.Crc32;

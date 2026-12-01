@@ -6,10 +6,12 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace HyperFetch
 {
@@ -131,10 +133,60 @@ namespace HyperFetch
         private const double ConnectingSplitGraceSeconds = 2.0; // do not split mid-TTFB handshake
         private const int OverlapWindowBytes = 16 * 1024;
         private readonly Dictionary<int, long> _segStatusTicks = new Dictionary<int, long>();
+        private readonly Dictionary<int, long> _segReservedEnd = new Dictionary<int, long>();
+        private readonly Dictionary<int, long> _segFlushedByte = new Dictionary<int, long>();
         private const int TransferBufferBytes = 81920; // 80 KB (< 85 KB LOH threshold)
-        private const int FileStreamBufferBytes = 65536;
+        private const int FileStreamBufferBytes = 262144; // 256 KB sequential/range write buffer
         private const int MaxPooledBuffers = 32;
         private static readonly ConcurrentBag<byte[]> BufferPool = new ConcurrentBag<byte[]>();
+        private static readonly ConcurrentDictionary<string, DownloadRunner> ActivePathLocks =
+            new ConcurrentDictionary<string, DownloadRunner>(StringComparer.OrdinalIgnoreCase);
+
+        private const uint FSCTL_SET_SPARSE = 0x000900C4;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            ref byte lpInBuffer,
+            int nInBufferSize,
+            IntPtr lpOutBuffer,
+            int nOutBufferSize,
+            out int lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        private readonly ManualResetEventSlim _stoppedEvent = new ManualResetEventSlim(true);
+        private volatile bool _retriedOrResumed;
+        public bool ForcePostSpotCheck { get; set; }
+        public bool PauseRequested { get { return _pauseRequested; } }
+
+        public bool WaitUntilStopped(int timeoutMs)
+        {
+            if (!_isRunning) return true;
+            try
+            {
+                return _stoppedEvent.Wait(timeoutMs);
+            }
+            catch
+            {
+                return !_isRunning;
+            }
+        }
+
+        internal static bool TrySetSparse(FileStream fs, bool sparse)
+        {
+            if (fs == null) return false;
+            try
+            {
+                byte flag = sparse ? (byte)1 : (byte)0;
+                int returned;
+                return DeviceIoControl(fs.SafeFileHandle, FSCTL_SET_SPARSE, ref flag, 1, IntPtr.Zero, 0, out returned, IntPtr.Zero);
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         private static byte[] RentBuffer()
         {
@@ -200,8 +252,10 @@ namespace HyperFetch
         {
             if (_isRunning) return;
             _isRunning = true;
+            _stoppedEvent.Reset();
             _pauseRequested = false;
             _rangeNotHonored = false;
+            _retriedOrResumed = false;
             _workerFailure = null;
             _lastTransientError = null;
             _activeWorkers = 0;
@@ -264,8 +318,9 @@ namespace HyperFetch
             req.Proxy = null;
             req.AllowAutoRedirect = true;
             req.MaximumAutomaticRedirections = 10;
-            req.Timeout = 25000;
-            req.ReadWriteTimeout = 25000;
+            req.KeepAlive = true;
+            req.Timeout = 30000;
+            req.ReadWriteTimeout = 35000;
             req.AutomaticDecompression = DecompressionMethods.None;
             req.ServicePoint.ConnectionLimit = 128;
             req.ServicePoint.Expect100Continue = false;
@@ -316,7 +371,7 @@ namespace HyperFetch
                 req.AddRange(rangeStart.Value);
             }
 
-            if (applyIfRange && rangeStart.HasValue && rangeStart.Value > 0)
+            if (applyIfRange && rangeStart.HasValue)
             {
                 string validator = ValidatorForIfRange();
                 if (validator != null)
@@ -387,7 +442,7 @@ namespace HyperFetch
                 Stopwatch probeSw = Stopwatch.StartNew();
                 try
                 {
-                    HttpWebRequest req = CreateWebRequest(_item.Url, 0, 0);
+                    HttpWebRequest req = CreateWebRequest(_item.Url, 0, 0, false);
                     using (probeToken.Register(() => { try { req.Abort(); } catch { } }))
                     {
                         resp = (HttpWebResponse)req.GetResponse();
@@ -430,6 +485,7 @@ namespace HyperFetch
                     _item.LatencyMs = (int)Math.Max(1L, probeSw.ElapsedMilliseconds);
                     ThrowIfGofileShareHtml(resp);
                     ThrowIfGofileDownloadPage(resp);
+                    ThrowIfUnexpectedHtmlResponse(resp, false);
                     ServerOriginResolver.PopulateOrigin(resp, _item, NotifyUpdate);
 
                     // Validators and any digest the server announces are captured before the
@@ -596,6 +652,55 @@ namespace HyperFetch
                 "Hyperfetch can re-resolve it.");
         }
 
+        private static readonly HashSet<string> BinaryNonHtmlExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin",
+            ".mkv", ".mp4", ".avi", ".mov", ".mp3", ".flac", ".pdf",
+            ".gz", ".gzip", ".tar", ".bz2", ".xz", ".zst", ".apk", ".dmg", ".cab", ".dll", ".sys"
+        };
+
+        private static bool IsStrongEtagMismatch(string expectedEtag, string actualEtag)
+        {
+            string a = (expectedEtag ?? "").Trim();
+            string b = (actualEtag ?? "").Trim();
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            if (a.StartsWith("W/", StringComparison.OrdinalIgnoreCase)) return false;
+            if (b.StartsWith("W/", StringComparison.OrdinalIgnoreCase)) return false;
+            return !string.Equals(a, b, StringComparison.Ordinal);
+        }
+
+        private void ThrowIfUnexpectedHtmlResponse(HttpWebResponse resp, bool isSegmentRequest, bool ignoreShareCandidate = false)
+        {
+            if (resp == null || _item == null || string.IsNullOrEmpty(_item.FileName)) return;
+            string ext = Path.GetExtension(_item.FileName);
+            if (string.IsNullOrEmpty(ext) || !BinaryNonHtmlExtensions.Contains(ext)) return;
+
+            string ct = resp.ContentType ?? "";
+            bool isHtml = ct.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                          ct.IndexOf("application/xhtml+xml", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!isHtml) return;
+
+            if (!isSegmentRequest && !ignoreShareCandidate)
+            {
+                string effectiveUrl = (resp.ResponseUri != null ? resp.ResponseUri.AbsoluteUri : null) ?? (_item != null ? _item.Url : null);
+                if (IsHtmlShareCandidate(effectiveUrl, resp.ContentType, _item.FileName))
+                    return;
+            }
+
+            if (isSegmentRequest && Interlocked.CompareExchange(ref _successfulResponses, 0, 0) > 0)
+            {
+                throw new HttpStatusException(
+                    503,
+                    "Server returned an HTML page (possible rate limit or WAF challenge) for a binary segment.",
+                    2);
+            }
+
+            throw new NotSupportedException(
+                "Server returned an HTML page (text/html) instead of the expected binary file (" +
+                _item.FileName +
+                "). The download link may have expired or requires a browser session.");
+        }
+
         /// <summary>
         /// Rewrites a queued Gofile share page into the direct CDN link, the account cookie the
         /// store host requires, and the size/digest Gofile already published. Runs on start and
@@ -726,10 +831,15 @@ namespace HyperFetch
 
             string endPart = rangePart.Substring(dash + 1).Trim();
             long parsedEnd;
-            if (long.TryParse(endPart, out parsedEnd)) end = parsedEnd;
+            if (!long.TryParse(endPart, out parsedEnd) || parsedEnd < start) return false;
+            end = parsedEnd;
 
             long parsedTotal;
-            if (long.TryParse(totalPart, out parsedTotal) && parsedTotal > 0) total = parsedTotal;
+            if (long.TryParse(totalPart, out parsedTotal) && parsedTotal > 0)
+            {
+                if (end >= parsedTotal) return false;
+                total = parsedTotal;
+            }
 
             return start >= 0;
         }
@@ -737,12 +847,22 @@ namespace HyperFetch
         /// <summary>
         /// A segment response is only usable when the server really served the requested
         /// byte range. Anything else (200 with the whole body, a shifted Content-Range,
-        /// a different total) would write bytes at the wrong offset, so the run is
-        /// aborted and restarted on a single connection instead.
+        /// a different total, truncated Content-Length, or ETag drift) would write bytes
+        /// at the wrong offset or stitch two file versions together.
         /// </summary>
-        private bool IsRangeResponseValid(HttpWebResponse resp, long requestedStart, long requestedEnd, out string reason)
+        private bool IsRangeResponseValid(
+            HttpWebResponse resp,
+            long requestedStart,
+            long requestedEnd,
+            out long respEnd,
+            out long respDeclaredLen,
+            out string reason,
+            out bool etagDrifted)
         {
+            respEnd = -1;
+            respDeclaredLen = 0;
             reason = null;
+            etagDrifted = false;
 
             if (resp.StatusCode != HttpStatusCode.PartialContent)
             {
@@ -766,31 +886,49 @@ namespace HyperFetch
                 return false;
             }
 
-            long expectedLength = requestedEnd - requestedStart + 1;
-            if (resp.ContentLength > 0 && resp.ContentLength > expectedLength)
-            {
-                reason = "206 response declares " + resp.ContentLength + " bytes for a " + expectedLength + " byte range";
-                return false;
-            }
-
             if (start != requestedStart)
             {
                 reason = "Content-Range starts at " + start + " but " + requestedStart + " was requested";
                 return false;
             }
 
-            if (end > requestedEnd)
+            if (end < start || end > requestedEnd)
             {
-                reason = "Content-Range ends at " + end + " beyond the requested end " + requestedEnd;
+                reason = "Content-Range ends at " + end + " outside requested range " + requestedStart + "-" + requestedEnd;
                 return false;
             }
 
-            if (total > 0 && _item.TotalBytes > 0 && total != _item.TotalBytes)
+            if (_item.TotalBytes > 0)
             {
-                reason = "remote size changed from " + _item.TotalBytes + " to " + total + " bytes";
+                if (total <= 0)
+                {
+                    reason = "206 response omitted total size on a known-size transfer";
+                    return false;
+                }
+                if (total != _item.TotalBytes)
+                {
+                    reason = "remote size changed from " + _item.TotalBytes + " to " + total + " bytes";
+                    return false;
+                }
+            }
+
+            long declaredLen = end - start + 1;
+            if (resp.ContentLength >= 0 && resp.ContentLength != declaredLen)
+            {
+                reason = "206 response declares Content-Length " + resp.ContentLength + " for a " + declaredLen + " byte Content-Range";
                 return false;
             }
 
+            string respEtag = resp.Headers["ETag"];
+            if (IsStrongEtagMismatch(_item.ETag, respEtag))
+            {
+                etagDrifted = true;
+                reason = "Remote ETag changed during download from " + _item.ETag + " to " + respEtag.Trim();
+                return false;
+            }
+
+            respEnd = end;
+            respDeclaredLen = declaredLen;
             return true;
         }
 
@@ -875,13 +1013,18 @@ namespace HyperFetch
                 long to = seg.CurrentByte - 1;
 
                 byte[] onDisk = ReadBytesFromDisk(_item.SavePath, from, (int)window);
-                if (onDisk == null) continue;
+                if (onDisk == null) return false;
 
                 bool differentSize;
                 byte[] remote = FetchBytes(from, to, token, out differentSize);
+                if (remote == null && !differentSize && !token.IsCancellationRequested)
+                {
+                    WaitMillisCancellable(150, token);
+                    remote = FetchBytes(from, to, token, out differentSize);
+                }
                 if (remote == null)
                 {
-                    if (differentSize) return false;   // remote total changed: definitely another file
+                    if (differentSize) return false;   // remote total/ETag changed: definitely another file
                     continue;                          // inconclusive: keep the plan
                 }
 
@@ -942,6 +1085,11 @@ namespace HyperFetch
                     if (start != from) return null;
 
                     if (total > 0 && _item.TotalBytes > 0 && total != _item.TotalBytes)
+                    {
+                        differentSize = true;
+                        return null;
+                    }
+                    if (IsStrongEtagMismatch(_item.ETag, resp.Headers["ETag"]))
                     {
                         differentSize = true;
                         return null;
@@ -1123,13 +1271,25 @@ namespace HyperFetch
         /// supplied one, the file must match it or the download is reported as failed - a
         /// byte-exact-looking file full of HTML, or with a duplicated head, is not a success.
         /// </summary>
-        private bool VerifyCompletedFile(out string problem)
+        private bool VerifyCompletedFile(out string problem, out bool deferSha256)
         {
             problem = null;
+            deferSha256 = false;
             if (string.IsNullOrEmpty(_item.SavePath) || !File.Exists(_item.SavePath)) return true;
 
             string source = string.IsNullOrEmpty(_item.ExpectedHashSource) ? "server" : _item.ExpectedHashSource;
             HashExpectation announced = HashExpectation.Parse(_item.ExpectedHash, source);
+
+            if (announced == null)
+            {
+                long len = 0;
+                try { len = new FileInfo(_item.SavePath).Length; } catch { }
+                if (len > 64L * 1024 * 1024)
+                {
+                    deferSha256 = true;
+                    return true;
+                }
+            }
 
             string sha;
             string hashProblem;
@@ -1323,16 +1483,33 @@ namespace HyperFetch
                 _item.SupportsRange = false;
                 _item.DownloadedBytes = 0;
                 _item.Segments = new List<SegmentState>();
+                _segStatusTicks.Clear();
+                _segReservedEnd.Clear();
+                _segFlushedByte.Clear();
             }
 
-            try
+            Exception truncateFailure = null;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                using (FileStream fs = new FileStream(_item.SavePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                try
                 {
-                    fs.SetLength(0);
+                    using (FileStream fs = new FileStream(_item.SavePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                    {
+                        fs.SetLength(0);
+                    }
+                    truncateFailure = null;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    truncateFailure = ex;
+                    Thread.Sleep(50);
                 }
             }
-            catch { }
+            if (truncateFailure != null)
+            {
+                throw new IOException("Could not reset file for single-stream download: " + truncateFailure.Message, truncateFailure);
+            }
 
             _item.Status = "Downloading";
             _item.ErrorMessage = null;
@@ -1375,11 +1552,48 @@ namespace HyperFetch
             return "download.bin";
         }
 
+        private static string NormalizePathLockKey(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            try { return Path.GetFullPath(path.Trim()); }
+            catch { return path.Trim(); }
+        }
+
+        private string AcquirePathLock(string path)
+        {
+            string key = NormalizePathLockKey(path);
+            if (string.IsNullOrEmpty(key)) return null;
+
+            DownloadRunner blocker;
+            if (ActivePathLocks.TryGetValue(key, out blocker) && !object.ReferenceEquals(blocker, this))
+            {
+                blocker.WaitUntilStopped(5000);
+            }
+
+            if (!ActivePathLocks.TryAdd(key, this))
+            {
+                DownloadRunner existing;
+                if (ActivePathLocks.TryGetValue(key, out existing) && !object.ReferenceEquals(existing, this))
+                    throw new IOException("Another download is currently writing to this file.");
+            }
+            return key;
+        }
+
+        private void ReleasePathLock(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            ((ICollection<KeyValuePair<string, DownloadRunner>>)ActivePathLocks).Remove(
+                new KeyValuePair<string, DownloadRunner>(key, this));
+        }
+
         private void ExecuteDownloadAsync(CancellationToken token)
         {
             Stopwatch activeSw = Stopwatch.StartNew();
+            string lockedPath = null;
             try
             {
+                lockedPath = AcquirePathLock(_item.SavePath);
+
                 _item.Status = "Connecting";
                 _item.ErrorMessage = null;
                 NotifyUpdate();
@@ -1395,11 +1609,21 @@ namespace HyperFetch
                 lock (_segLock)
                 {
                     _segStatusTicks.Clear();
+                    _segReservedEnd.Clear();
+                    _segFlushedByte.Clear();
                 }
 
                 if (_item.TotalBytes <= 0 || _item.Segments == null || _item.Segments.Count == 0)
                 {
                     ProbeServer();
+                }
+
+                string updatedLockKey = NormalizePathLockKey(_item.SavePath);
+                if (!string.IsNullOrEmpty(updatedLockKey) && !string.Equals(updatedLockKey, lockedPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    string newLocked = AcquirePathLock(updatedLockKey);
+                    ReleasePathLock(lockedPath);
+                    lockedPath = newLocked;
                 }
 
                 // A segmented plan saved by an earlier run is only reusable when the
@@ -1427,29 +1651,32 @@ namespace HyperFetch
                 // A coherent plan can still belong to a different file (the URL now serves a new
                 // build). Verified bytes are the difference between "resume" and "stitch two
                 // versions together".
-                if (_item.Segments != null && _item.Segments.Count > 0 && HasAnyProgress() &&
-                    !VerifyResumeOverlap(token))
+                if (_item.Segments != null && _item.Segments.Count > 0 && HasAnyProgress())
                 {
-                    _item.RestartReason = "The file on the server changed since the partial download; restarting from byte 0.";
-                    lock (_segLock)
+                    _retriedOrResumed = true;
+                    if (!VerifyResumeOverlap(token))
                     {
-                        _item.Segments.Clear();
-                        _item.DownloadedBytes = 0;
-                        _item.Sha256 = null;
-                    }
-                    try
-                    {
-                        if (File.Exists(_item.SavePath))
+                        _item.RestartReason = "The file on the server changed since the partial download; restarting from byte 0.";
+                        lock (_segLock)
                         {
-                            using (FileStream fs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                            _item.Segments.Clear();
+                            _item.DownloadedBytes = 0;
+                            _item.Sha256 = null;
+                        }
+                        try
+                        {
+                            if (File.Exists(_item.SavePath))
                             {
-                                fs.SetLength(0);
+                                using (FileStream fs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                                {
+                                    fs.SetLength(0);
+                                }
                             }
                         }
+                        catch { }
+                        StorageManager.SaveItemMeta(_item);
+                        NotifyUpdate();
                     }
-                    catch { }
-                    StorageManager.SaveItemMeta(_item);
-                    NotifyUpdate();
                 }
 
                 // Refuse to start a transfer the disk cannot hold: preallocating used to fill the
@@ -1475,8 +1702,10 @@ namespace HyperFetch
                     {
                         if (_item.SupportsRange && _item.TotalBytes > 0)
                         {
-                            using (FileStream fs = new FileStream(_item.SavePath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite))
+                            using (FileStream fs = new FileStream(_item.SavePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
                             {
+                                if (_item.TotalBytes >= 32L * 1024 * 1024)
+                                    TrySetSparse(fs, true);
                                 fs.SetLength(_item.TotalBytes);
                             }
 
@@ -1606,26 +1835,74 @@ namespace HyperFetch
                     bool sizeMatches = !sizeKnown || fileLength == _item.TotalBytes;
 
                     // "Completed" is only reported when every byte range finished, the file
-                    // on disk matches the expected size, a portable executable has not
-                    // been truncated, and the announced checksum (if any) matches. A
-                    // truncated or partially written file used to be reported as a
-                    // successful download.
+                    // on disk matches the expected size, seam spot-checks pass, archive/PE
+                    // structure is intact, and the announced checksum (if any) matches.
+                    if (allSegmentsComplete && sizeMatches)
+                    {
+                        _item.Status = "Verifying";
+                        NotifyUpdate();
+                    }
+
                     Durability.FlushToDisk(_item.SavePath);
 
+                    string spotProblem = null;
+                    bool spotOk = !allSegmentsComplete || !sizeMatches ||
+                        VerifyAndRepairCompletedSegments(token, out spotProblem);
+
+                    if (spotOk && allSegmentsComplete && sizeMatches)
+                    {
+                        try { fileLength = new FileInfo(_item.SavePath).Length; } catch { }
+                        sizeMatches = !sizeKnown || fileLength == _item.TotalBytes;
+                    }
+
+                    if (_item.SupportsRange && _item.TotalBytes >= 32L * 1024 * 1024 && File.Exists(_item.SavePath))
+                    {
+                        try
+                        {
+                            using (FileStream sfs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                            {
+                                TrySetSparse(sfs, false);
+                            }
+                        }
+                        catch { }
+                        Durability.FlushToDisk(_item.SavePath);
+                    }
+
                     string structureProblem = null;
-                    bool structureOk = sizeMatches && allSegmentsComplete &&
+                    bool structureOk = spotOk && sizeMatches && allSegmentsComplete &&
                         FileIntegrity.ValidateCompletedBinary(_item.SavePath, out structureProblem);
 
                     string hashProblem = null;
-                    bool hashOk = structureOk && VerifyCompletedFile(out hashProblem);
+                    bool deferSha256 = false;
+                    bool hashOk = structureOk && VerifyCompletedFile(out hashProblem, out deferSha256);
 
-                    if (allSegmentsComplete && sizeMatches && structureOk && hashOk)
+                    if (allSegmentsComplete && sizeMatches && spotOk && structureOk && hashOk)
                     {
                         _item.Status = "Completed";
                         if (_item.TotalBytes > 0)
                             _item.DownloadedBytes = _item.TotalBytes;
                         _item.CompletedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
                         StorageManager.DeleteItemMeta(_item);
+
+                        if (deferSha256)
+                        {
+                            string bgPath = _item.SavePath;
+                            DownloadItem bgItem = _item;
+                            Action<DownloadItem> bgNotify = _onUpdated;
+                            Task.Run(() =>
+                            {
+                                string bgSha;
+                                string bgProb;
+                                if (FileHasher.ComputeSha256AndVerify(bgPath, null, out bgSha, out bgProb) && bgSha != null)
+                                {
+                                    bgItem.Sha256 = bgSha;
+                                    if (bgNotify != null)
+                                    {
+                                        try { bgNotify(bgItem); } catch { }
+                                    }
+                                }
+                            });
+                        }
                     }
                     else
                     {
@@ -1633,6 +1910,10 @@ namespace HyperFetch
                         if (!hashOk && !string.IsNullOrEmpty(hashProblem))
                         {
                             _item.ErrorMessage = hashProblem;
+                        }
+                        else if (!spotOk && !string.IsNullOrEmpty(spotProblem))
+                        {
+                            _item.ErrorMessage = spotProblem;
                         }
                         else if (string.IsNullOrEmpty(_item.ErrorMessage))
                         {
@@ -1682,7 +1963,9 @@ namespace HyperFetch
             {
                 // Accumulated transfer time across pause/resume, used for average speed.
                 _item.ActiveSeconds += activeSw.Elapsed.TotalSeconds;
+                ReleasePathLock(lockedPath);
                 _isRunning = false;
+                _stoppedEvent.Set();
                 CancellationTokenSource ctsToDispose = Interlocked.Exchange(ref _cts, null);
                 if (ctsToDispose != null)
                 {
@@ -1690,6 +1973,157 @@ namespace HyperFetch
                 }
                 NotifyUpdate();
             }
+        }
+
+        private List<long[]> BuildPostCheckWindows()
+        {
+            List<long[]> windows = new List<long[]>();
+            long total = _item.TotalBytes;
+            if (total <= 0) return windows;
+
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            Action<long, long> addWindow = (from, to) =>
+            {
+                long f = Math.Max(0L, from);
+                long t = Math.Min(total - 1, to);
+                if (t < f) return;
+                string key = f + ":" + t;
+                if (seen.Add(key))
+                    windows.Add(new long[] { f, t });
+            };
+
+            addWindow(0L, Math.Min(4095L, total - 1));
+            addWindow(Math.Max(0L, total - 4096L), total - 1);
+
+            List<SegmentState> segs;
+            lock (_segLock)
+            {
+                segs = new List<SegmentState>(_item.Segments);
+            }
+            segs.Sort((a, b) => b.Id.CompareTo(a.Id));
+            foreach (SegmentState s in segs)
+            {
+                if (windows.Count >= 6) break;
+                if (s.StartByte <= 0) continue;
+                addWindow(s.StartByte - 2048L, s.StartByte + 2047L);
+            }
+
+            return windows;
+        }
+
+        private List<SegmentState> FindMismatchedSegments(
+            List<long[]> windows,
+            CancellationToken token,
+            out bool remoteChanged,
+            out long badOffset)
+        {
+            remoteChanged = false;
+            badOffset = -1;
+            List<SegmentState> badSegs = new List<SegmentState>();
+            HashSet<int> badIds = new HashSet<int>();
+
+            List<SegmentState> allSegs;
+            lock (_segLock)
+            {
+                allSegs = new List<SegmentState>(_item.Segments);
+            }
+
+            foreach (long[] w in windows)
+            {
+                if (token.IsCancellationRequested) break;
+                long from = w[0];
+                long to = w[1];
+                int len = (int)(to - from + 1);
+
+                byte[] onDisk = ReadBytesFromDisk(_item.SavePath, from, len);
+                bool diffSize = false;
+                byte[] remote = FetchBytes(from, to, token, out diffSize);
+                if (diffSize)
+                {
+                    remoteChanged = true;
+                    badOffset = from;
+                    return badSegs;
+                }
+
+                bool mismatch = (onDisk == null) || (remote != null && !BytesEqual(onDisk, remote));
+                if (mismatch)
+                {
+                    if (badOffset < 0) badOffset = from;
+                    foreach (SegmentState s in allSegs)
+                    {
+                        if (s.StartByte <= to && s.EndByte >= from && badIds.Add(s.Id))
+                        {
+                            badSegs.Add(s);
+                        }
+                    }
+                }
+            }
+
+            return badSegs;
+        }
+
+        private bool VerifyAndRepairCompletedSegments(CancellationToken token, out string problem)
+        {
+            problem = null;
+            bool shouldSpotCheck =
+                _item.SupportsRange &&
+                _item.TotalBytes > 0 &&
+                _item.Segments != null &&
+                _item.Segments.Count > 1 &&
+                string.IsNullOrEmpty(_item.ExpectedHash) &&
+                (ForcePostSpotCheck ||
+                 _item.TotalBytes >= 64L * 1024 * 1024 ||
+                 _retriedOrResumed);
+
+            if (!shouldSpotCheck) return true;
+
+            List<long[]> windows = BuildPostCheckWindows();
+            if (windows.Count == 0) return true;
+
+            bool remoteChanged;
+            long badOffset;
+            List<SegmentState> mismatched = FindMismatchedSegments(windows, token, out remoteChanged, out badOffset);
+            if (remoteChanged)
+            {
+                problem = "Remote file changed during download; please download again.";
+                return false;
+            }
+            if (mismatched.Count == 0) return true;
+
+            lock (_segLock)
+            {
+                foreach (SegmentState s in mismatched)
+                {
+                    s.CurrentByte = s.StartByte;
+                    s.Status = "Waiting";
+                    s.SpeedBps = 0;
+                    _segReservedEnd.Remove(s.Id);
+                    _segFlushedByte.Remove(s.Id);
+                }
+            }
+
+            RunDynamicSegmentedWorkers(token);
+            if (_rangeNotHonored || _workerFailure != null || !AreAllSegmentsComplete())
+            {
+                problem = "Post-download repair failed: segment re-download did not complete.";
+                return false;
+            }
+
+            Durability.FlushToDisk(_item.SavePath);
+
+            mismatched = FindMismatchedSegments(windows, token, out remoteChanged, out badOffset);
+            if (remoteChanged)
+            {
+                problem = "Remote file changed during download; please download again.";
+                return false;
+            }
+            if (mismatched.Count > 0)
+            {
+                problem = "Post-download integrity spot-check failed: byte mismatch at offset " + badOffset + ".";
+                return false;
+            }
+
+            return true;
         }
 
         private void SaveItemMetaSnapshot()
@@ -1706,11 +2140,17 @@ namespace HyperFetch
                     segSnapshot = new List<SegmentState>(_item.Segments.Count);
                     foreach (SegmentState s in _item.Segments)
                     {
+                        long safeCurrent = s.CurrentByte;
+                        long flushed;
+                        if (_segFlushedByte.TryGetValue(s.Id, out flushed) && flushed >= s.StartByte)
+                        {
+                            safeCurrent = Math.Min(safeCurrent, flushed);
+                        }
                         segSnapshot.Add(new SegmentState
                         {
                             Id = s.Id,
                             StartByte = s.StartByte,
-                            CurrentByte = s.CurrentByte,
+                            CurrentByte = safeCurrent,
                             EndByte = s.EndByte,
                             Status = s.Status,
                             SpeedBps = s.SpeedBps
@@ -1800,7 +2240,7 @@ namespace HyperFetch
                     long already = 0;
                     try { if (File.Exists(_item.SavePath)) already = new FileInfo(_item.SavePath).Length; } catch { already = 0; }
 
-                    if (_item.TotalBytes > 0 && already >= _item.TotalBytes)
+                    if (_item.TotalBytes > 0 && seg.CurrentByte >= _item.TotalBytes && already >= _item.TotalBytes)
                     {
                         seg.StartByte = 0;
                         seg.CurrentByte = _item.TotalBytes;
@@ -1811,8 +2251,11 @@ namespace HyperFetch
                     }
 
                     // Only ask for a partial body when the size is known and the server is
-                    // believed to serve ranges; otherwise start clean.
-                    long resumeFrom = (_item.SupportsRange && _item.TotalBytes > 0 && already > 0 && already < _item.TotalBytes) ? already : 0;
+                    // believed to serve ranges AND progress already exists; otherwise start clean.
+                    long resumeFrom = (_item.SupportsRange && _item.TotalBytes > 0 &&
+                        seg.CurrentByte > 0 && already >= seg.CurrentByte && seg.CurrentByte < _item.TotalBytes)
+                        ? seg.CurrentByte
+                        : 0;
 
                     try
                     {
@@ -1822,6 +2265,7 @@ namespace HyperFetch
                         {
                             ThrowIfGofileShareHtml(resp);
                             ThrowIfGofileDownloadPage(resp);
+                            ThrowIfUnexpectedHtmlResponse(resp, false);
                             CaptureValidators(resp);
 
                             // Content-Encoding coded entities: the saved file is the decoded
@@ -1876,6 +2320,7 @@ namespace HyperFetch
                                         if (sampleGuard != null)
                                             throw new NotSupportedException(sampleGuard);
                                     }
+                                    ThrowIfUnexpectedHtmlResponse(resp, false, true);
                                 }
 
                                 using (FileStream fs = new FileStream(
@@ -2242,11 +2687,17 @@ namespace HyperFetch
 
                 long nowTicks = DateTime.UtcNow.Ticks;
                 SegmentState largest = null;
+                long largestSafeCurrent = 0;
                 long maxRem = 0;
 
                 foreach (SegmentState s in _item.Segments)
                 {
-                    long rem = s.EndByte - s.CurrentByte + 1;
+                    long safeCurrent = s.CurrentByte;
+                    long reservedEnd;
+                    if (_segReservedEnd.TryGetValue(s.Id, out reservedEnd) && reservedEnd + 1 > safeCurrent)
+                        safeCurrent = reservedEnd + 1;
+
+                    long rem = s.EndByte - safeCurrent + 1;
                     if (!CanSplitSegmentForSteal(s, rem, nowTicks))
                         continue;
 
@@ -2254,13 +2705,17 @@ namespace HyperFetch
                     {
                         maxRem = rem;
                         largest = s;
+                        largestSafeCurrent = safeCurrent;
                     }
                 }
 
                 if (largest == null)
                     return null;
 
-                long mid = largest.CurrentByte + (maxRem / 2);
+                long mid = largestSafeCurrent + (maxRem / 2);
+                if (mid <= largestSafeCurrent || mid > largest.EndByte)
+                    return null;
+
                 long oldEnd = largest.EndByte;
                 largest.EndByte = mid - 1;
 
@@ -2275,6 +2730,7 @@ namespace HyperFetch
 
                 _segStatusTicks[newSeg.Id] = nowTicks;
                 _item.Segments.Add(newSeg);
+                _retriedOrResumed = true;
                 return newSeg;
             }
         }
@@ -2330,9 +2786,18 @@ namespace HyperFetch
 
                         ThrowIfGofileShareHtml(resp);
                         ThrowIfGofileDownloadPage(resp);
+                        ThrowIfUnexpectedHtmlResponse(resp, true);
 
-                        if (!IsRangeResponseValid(resp, startPos, endPos, out violationReason))
+                        long respEnd;
+                        long respDeclaredLen;
+                        bool etagDrifted;
+                        if (!IsRangeResponseValid(resp, startPos, endPos, out respEnd, out respDeclaredLen, out violationReason, out etagDrifted))
                         {
+                            if (etagDrifted)
+                            {
+                                throw new NotSupportedException(violationReason);
+                            }
+
                             // The server did not deliver the range that was asked for, so its
                             // body must not be written at this offset. Stop the whole run and
                             // let ExecuteDownloadAsync redo it on a single connection.
@@ -2347,6 +2812,9 @@ namespace HyperFetch
 
                         Interlocked.Increment(ref _successfulResponses);
 
+                        long bytesReadFromResp = 0;
+                        bool done = false;
+
                         using (FileStream fs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
                         {
                             fs.Seek(startPos, SeekOrigin.Begin);
@@ -2360,17 +2828,20 @@ namespace HyperFetch
                             {
                                 Stopwatch segSw = Stopwatch.StartNew();
                                 long windowBytes = 0;
+                                long bytesSinceFlush = 0;
 
                                 while (!workerToken.IsCancellationRequested)
                                 {
                                     int read = netStream.Read(buffer, 0, buffer.Length);
                                     if (read <= 0) break;
 
+                                    long writeOffset = 0;
                                     int toWrite = 0;
-                                    bool done = false;
                                     lock (_segLock)
                                     {
-                                        long allowed = seg.EndByte - seg.CurrentByte + 1;
+                                        writeOffset = seg.CurrentByte;
+                                        long effectiveEnd = Math.Min(seg.EndByte, respEnd);
+                                        long allowed = effectiveEnd - writeOffset + 1;
                                         if (allowed <= 0)
                                         {
                                             done = true;
@@ -2378,19 +2849,49 @@ namespace HyperFetch
                                         else
                                         {
                                             toWrite = (int)Math.Min((long)read, allowed);
+                                            _segReservedEnd[seg.Id] = writeOffset + toWrite - 1;
                                         }
                                     }
 
                                     if (toWrite > 0)
                                     {
-                                        GlobalSpeedLimiter.Throttle(toWrite, workerToken);
-                                        fs.Write(buffer, 0, toWrite);
-                                        lock (_segLock)
+                                        try
                                         {
-                                            seg.CurrentByte += toWrite;
-                                            if (seg.CurrentByte > seg.EndByte)
-                                                done = true;
+                                            GlobalSpeedLimiter.Throttle(toWrite, workerToken);
+                                            if (workerToken.IsCancellationRequested) break;
+
+                                            if (fs.Position != writeOffset)
+                                                fs.Seek(writeOffset, SeekOrigin.Begin);
+
+                                            fs.Write(buffer, 0, toWrite);
+                                            bytesReadFromResp += toWrite;
+                                            bytesSinceFlush += toWrite;
+
+                                            if (bytesSinceFlush >= 2 * 1024 * 1024)
+                                            {
+                                                fs.Flush();
+                                                bytesSinceFlush = 0;
+                                                lock (_segLock)
+                                                {
+                                                    _segFlushedByte[seg.Id] = writeOffset + toWrite;
+                                                }
+                                            }
+
+                                            lock (_segLock)
+                                            {
+                                                seg.CurrentByte = writeOffset + toWrite;
+                                                if (seg.CurrentByte > seg.EndByte || seg.CurrentByte > respEnd)
+                                                    done = true;
+                                            }
                                         }
+                                        finally
+                                        {
+                                            lock (_segLock)
+                                            {
+                                                _segReservedEnd.Remove(seg.Id);
+                                            }
+                                        }
+
                                         TouchProgress();
                                         windowBytes += toWrite;
                                         if (segSw.ElapsedMilliseconds >= 400)
@@ -2410,6 +2911,17 @@ namespace HyperFetch
                             }
 
                             fs.Flush();
+                            lock (_segLock)
+                            {
+                                _segFlushedByte[seg.Id] = seg.CurrentByte;
+                            }
+                        }
+
+                        if (done && bytesReadFromResp < respDeclaredLen)
+                        {
+                            // Abort the HTTP request so an unread response body never leaves
+                            // stale bytes on a recycled keep-alive socket.
+                            try { req.Abort(); } catch { }
                         }
                     }
 
@@ -2445,12 +2957,14 @@ namespace HyperFetch
                     long attemptAdvanced = seg.CurrentByte - startPos;
                     if (attemptAdvanced > 0 && progressEofResets < 64)
                     {
+                        _retriedOrResumed = true;
                         progressEofResets++;
                         retries = 0;
                         WaitMillisCancellable(150, workerToken);
                         continue;
                     }
 
+                    _retriedOrResumed = true;
                     retries++;
                     if (retries <= maxRetries)
                     {
@@ -2531,6 +3045,7 @@ namespace HyperFetch
                     }
 
                     retries++;
+                    _retriedOrResumed = true;
                     _lastTransientError = "Segment #" + seg.Id + ": " + failureDesc;
 
                     if ((rateStatus != 0 || isTimeout) &&

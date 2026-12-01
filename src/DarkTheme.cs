@@ -219,7 +219,8 @@ namespace HyperFetch
             if (status.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) ||
                 status.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return AccentSuccess;
             if (status.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
-                status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
+                status.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase) ||
+                status.StartsWith("Verifying", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
             if (status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return AccentPaused;
             if (status.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return AccentDanger;
             return TextPrimary;

@@ -16,6 +16,8 @@ namespace HyperFetch
         private List<DownloadItem> _items;
         private readonly ConcurrentDictionary<string, DownloadRunner> _runners = new ConcurrentDictionary<string, DownloadRunner>();
         private readonly Dictionary<string, DownloadProgressForm> _openDialogs = new Dictionary<string, DownloadProgressForm>();
+        private readonly Dictionary<string, CaptureConfirmDialog> _openCaptureDialogs = new Dictionary<string, CaptureConfirmDialog>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _pendingRestarts = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> _completionPopupsShown = new HashSet<string>();
         private LocalApiServer _apiServer;
         private readonly BridgeUiDispatcher _bridgeDispatcher = new BridgeUiDispatcher();
@@ -943,7 +945,7 @@ namespace HyperFetch
             else if (action == "pause")
             {
                 DownloadRunner r;
-                if (_runners.TryGetValue(target.Id, out r)) { r.Pause(); _runners.TryRemove(target.Id, out r); }
+                if (_runners.TryGetValue(target.Id, out r)) { r.Pause(); }
             }
             else if (action == "resume")
             {
@@ -1004,11 +1006,20 @@ namespace HyperFetch
                 DownloadItem activeDup = FindItem(x =>
                     (string.Equals(x.Url, cleanUrl, StringComparison.OrdinalIgnoreCase) ||
                      string.Equals(x.SourceUrl, cleanUrl, StringComparison.OrdinalIgnoreCase)) &&
-                    (x.Status == "Downloading" || x.Status == "Connecting" || x.Status == "Queued"));
+                    (x.Status == "Downloading" || x.Status == "Connecting" || x.Status == "Verifying" || x.Status == "Queued"));
                 if (activeDup != null)
                 {
                     BridgeDiagnostics.Log("capture_dup_ignored", cleanUrl, activeDup.Status);
                     if (_config.ShowProgressDialogOnCapture) ShowDownloadProgressWindow(activeDup);
+                    return;
+                }
+
+                CaptureConfirmDialog openConfirm;
+                if (_openCaptureDialogs.TryGetValue(cleanUrl, out openConfirm) && openConfirm != null && !openConfirm.IsDisposed)
+                {
+                    openConfirm.BringToFront();
+                    openConfirm.Activate();
+                    try { SetForegroundWindow(openConfirm.Handle); } catch { }
                     return;
                 }
 
@@ -1034,6 +1045,15 @@ namespace HyperFetch
                             anchor,
                             startNow);
                     });
+                _openCaptureDialogs[cleanUrl] = confirm;
+                confirm.FormClosed += (s, e) =>
+                {
+                    CaptureConfirmDialog cur;
+                    if (_openCaptureDialogs.TryGetValue(cleanUrl, out cur) && object.ReferenceEquals(cur, confirm))
+                    {
+                        _openCaptureDialogs.Remove(cleanUrl);
+                    }
+                };
                 confirm.Show();
                 confirm.BringToFront();
                 confirm.Activate();
@@ -1073,7 +1093,7 @@ namespace HyperFetch
             DownloadItem activeDup = FindItem(x =>
                 (string.Equals(x.Url, cleanUrl, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(x.SourceUrl, cleanUrl, StringComparison.OrdinalIgnoreCase)) &&
-                (x.Status == "Downloading" || x.Status == "Connecting" || x.Status == "Queued"));
+                (x.Status == "Downloading" || x.Status == "Connecting" || x.Status == "Verifying" || x.Status == "Queued"));
             if (activeDup != null)
             {
                 if (showProgressDialog) ShowDownloadProgressWindow(activeDup, anchorCenter);
@@ -1111,14 +1131,14 @@ namespace HyperFetch
             Directory.CreateDirectory(catFolder);
 
             string savePath = Path.Combine(catFolder, fileName);
-            if (File.Exists(savePath))
+            if (IsSavePathInUse(savePath))
             {
                 string stem = Path.GetFileNameWithoutExtension(fileName);
                 string ext = Path.GetExtension(fileName);
                 for (int i = 1; i < 1000; i++)
                 {
                     string cand = Path.Combine(catFolder, string.Format("{0} ({1}){2}", stem, i, ext));
-                    if (!File.Exists(cand))
+                    if (!IsSavePathInUse(cand))
                     {
                         savePath = cand;
                         fileName = Path.GetFileName(cand);
@@ -1342,20 +1362,78 @@ namespace HyperFetch
             catch { }
         }
 
+        private bool IsSavePathInUse(string candidatePath)
+        {
+            if (File.Exists(candidatePath)) return true;
+            List<DownloadItem> snapshot = SnapshotItems();
+            foreach (DownloadItem existing in snapshot)
+            {
+                if (existing == null || string.IsNullOrEmpty(existing.SavePath)) continue;
+                if (existing.Status != "Completed" &&
+                    string.Equals(existing.SavePath, candidatePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         private void StartOrResumeItem(DownloadItem item)
         {
             if (item == null || item.Status == "Completed") return;
             DownloadRunner existing;
-            if (_runners.TryGetValue(item.Id, out existing) && existing.IsRunning)
-                return;
-
-            DownloadRunner runner = new DownloadRunner(item, updated =>
+            if (_runners.TryGetValue(item.Id, out existing))
             {
-                bool terminalOrPaused = (updated.Status != "Downloading" && updated.Status != "Connecting");
+                if (existing.IsRunning)
+                {
+                    if (!existing.PauseRequested)
+                        return;
+
+                    lock (_pendingRestarts)
+                    {
+                        if (!_pendingRestarts.Add(item.Id)) return;
+                    }
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        try
+                        {
+                            existing.WaitUntilStopped(5000);
+                        }
+                        finally
+                        {
+                            lock (_pendingRestarts) { _pendingRestarts.Remove(item.Id); }
+                        }
+                        if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                        {
+                            try
+                            {
+                                this.BeginInvoke(new Action(() =>
+                                {
+                                    DownloadItem stillPresent = FindItem(x => x.Id == item.Id);
+                                    if (stillPresent != null && stillPresent.Status != "Completed")
+                                    {
+                                        StartOrResumeItem(stillPresent);
+                                    }
+                                }));
+                            }
+                            catch { }
+                        }
+                    });
+                    return;
+                }
+
+                ((ICollection<KeyValuePair<string, DownloadRunner>>)_runners).Remove(
+                    new KeyValuePair<string, DownloadRunner>(item.Id, existing));
+            }
+
+            DownloadRunner runner = null;
+            runner = new DownloadRunner(item, updated =>
+            {
+                bool terminalOrPaused = (updated.Status != "Downloading" && updated.Status != "Connecting" && updated.Status != "Verifying");
                 if (terminalOrPaused)
                 {
-                    DownloadRunner rem;
-                    _runners.TryRemove(updated.Id, out rem);
+                    ((ICollection<KeyValuePair<string, DownloadRunner>>)_runners).Remove(
+                        new KeyValuePair<string, DownloadRunner>(updated.Id, runner));
                 }
                 if (updated.Status == "Completed")
                 {
@@ -1383,7 +1461,7 @@ namespace HyperFetch
                 {
                     SaveDownloadsSnapshot();
                 }
-                else if (updated.Status == "Downloading")
+                else if (updated.Status == "Downloading" || updated.Status == "Verifying")
                 {
                     SaveDownloadsSnapshotAsync(false);
                 }
@@ -1400,8 +1478,10 @@ namespace HyperFetch
             DownloadRunner runner;
             if (_runners.TryGetValue(item.Id, out runner) && runner.IsRunning)
             {
-                runner.Pause();
-                _runners.TryRemove(item.Id, out runner);
+                if (!runner.PauseRequested)
+                    runner.Pause();
+                else
+                    StartOrResumeItem(item);
             }
             else if (item.Status != "Completed")
             {
@@ -1578,7 +1658,7 @@ namespace HyperFetch
             int activeCount = 0;
             foreach (DownloadItem d in snapshot)
             {
-                if (d.Status == "Downloading" || d.Status == "Connecting")
+                if (d.Status == "Downloading" || d.Status == "Connecting" || d.Status == "Verifying")
                 {
                     activeCount++;
                     totalSpeed += d.SpeedBps;
@@ -1676,7 +1756,6 @@ namespace HyperFetch
                 if (_runners.TryGetValue(sel.Id, out runner))
                 {
                     runner.Pause();
-                    _runners.TryRemove(sel.Id, out runner);
                 }
                 else
                 {
@@ -1694,7 +1773,6 @@ namespace HyperFetch
             {
                 kv.Value.Pause();
             }
-            _runners.Clear();
             SaveDownloadsSnapshot();
             if (!this.IsDisposed && !this.Disposing)
                 RefreshDownloadTable();
@@ -1705,6 +1783,8 @@ namespace HyperFetch
             DownloadItem sel = GetSelectedDownload();
             if (sel == null) return;
             PauseSelected();
+            DownloadRunner removed;
+            _runners.TryRemove(sel.Id, out removed);
             StorageManager.DeleteItemMeta(sel);
             lock (_items) { _items.Remove(sel); }
             SaveDownloadsSnapshot();

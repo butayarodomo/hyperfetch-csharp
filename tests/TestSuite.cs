@@ -456,6 +456,25 @@ namespace HyperFetchTests
             }
             Console.WriteLine("[PASS] Test 31 MaxConnections=8 strictly capped with zero tail-splitting storm (" + tailInfo + ")");
 
+            // ---- Test 32: corruption prevention matrix (HTML guard, ETag drift, Content-Length, archive validation, runner lock, seam auto-repair) ----
+            string corruptErr = RunCorruptionPreventionMatrixTest();
+            if (corruptErr != null)
+            {
+                Console.WriteLine("[FAIL] Test 32 corruption prevention: " + corruptErr);
+                return 1;
+            }
+            Console.WriteLine("[PASS] Test 32 HTML guard, ETag drift, Content-Length validation, archive headers, rapid pause/resume lock & seam auto-repair verified");
+
+            // ---- Test 33: fast CNG SHA-256 and NTFS sparse preallocation ----
+            string optInfo;
+            string optErr = RunIntegrityOptimizationTest(out optInfo);
+            if (optErr != null)
+            {
+                Console.WriteLine("[FAIL] Test 33 integrity optimization: " + optErr);
+                return 1;
+            }
+            Console.WriteLine("[PASS] Test 33 fast SHA-256 & sparse preallocation (" + optInfo + ")");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -3741,6 +3760,391 @@ namespace HyperFetchTests
                     return "server observed > 9 concurrent requests (even allowing probe overlap) (" + info + ")";
             }
 
+            return null;
+        }
+
+        private sealed class CorruptionScenarioServer : IDisposable
+        {
+            private readonly TcpListener _listener;
+            private volatile bool _running = true;
+            private readonly byte[] _payload;
+            private readonly string _mode;
+            private int _corruptInjected;
+            public int NonRangeRequests;
+
+            public CorruptionScenarioServer(byte[] payload, string mode)
+            {
+                _payload = payload;
+                _mode = mode;
+                _listener = new TcpListener(IPAddress.Loopback, 0);
+                _listener.Start();
+                Task.Run(() => Loop());
+            }
+
+            public string UrlFor(string path)
+            {
+                IPEndPoint ep = (IPEndPoint)_listener.LocalEndpoint;
+                return "http://127.0.0.1:" + ep.Port + path;
+            }
+
+            private async Task Loop()
+            {
+                while (_running)
+                {
+                    try
+                    {
+                        TcpClient c = await _listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                        Task ignored = Task.Run(() => Serve(c));
+                    }
+                    catch { if (!_running) break; }
+                }
+            }
+
+            private void Serve(TcpClient c)
+            {
+                using (c)
+                using (NetworkStream ns = c.GetStream())
+                {
+                    byte[] buf = new byte[8192];
+                    MemoryStream ms = new MemoryStream();
+                    int headerEnd = -1;
+                    while (headerEnd < 0)
+                    {
+                        int r = ns.Read(buf, 0, buf.Length);
+                        if (r <= 0) return;
+                        ms.Write(buf, 0, r);
+                        byte[] cur = ms.ToArray();
+                        for (int i = 0; i <= cur.Length - 4; i++)
+                            if (cur[i] == 13 && cur[i + 1] == 10 && cur[i + 2] == 13 && cur[i + 3] == 10) { headerEnd = i; break; }
+                    }
+
+                    string head = Encoding.ASCII.GetString(ms.ToArray(), 0, headerEnd);
+                    bool hasRange = false;
+                    long rangeStart = 0;
+                    long rangeEnd = _payload.Length - 1;
+                    foreach (string line in head.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (line.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase))
+                        {
+                            hasRange = true;
+                            string spec = line.Substring("Range: bytes=".Length).Trim();
+                            string[] parts = spec.Split('-');
+                            long.TryParse(parts[0], out rangeStart);
+                            if (parts.Length > 1 && parts[1].Length > 0) long.TryParse(parts[1], out rangeEnd);
+                        }
+                    }
+                    if (rangeEnd >= _payload.Length) rangeEnd = _payload.Length - 1;
+                    if (rangeStart < 0) rangeStart = 0;
+
+                    if (!hasRange) Interlocked.Increment(ref NonRangeRequests);
+
+                    if (_mode == "html")
+                    {
+                        byte[] html = Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body>Session expired</body></html>");
+                        string h = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + html.Length + "\r\nConnection: close\r\n\r\n";
+                        byte[] hb = Encoding.ASCII.GetBytes(h);
+                        ns.Write(hb, 0, hb.Length);
+                        ns.Write(html, 0, html.Length);
+                        ns.Flush();
+                        return;
+                    }
+
+                    if (_mode == "etag_drift")
+                    {
+                        string etag = (rangeStart > 0) ? "\"v2\"" : "\"v1\"";
+                        int len = (int)(rangeEnd - rangeStart + 1);
+                        string h = string.Format(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {0}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {1}-{2}/{3}\r\nContent-Length: {4}\r\nConnection: close\r\n\r\n",
+                            etag, rangeStart, rangeEnd, _payload.Length, len);
+                        byte[] hb = Encoding.ASCII.GetBytes(h);
+                        ns.Write(hb, 0, hb.Length);
+                        ns.Write(_payload, (int)rangeStart, len);
+                        ns.Flush();
+                        return;
+                    }
+
+                    if (_mode == "bad_cl")
+                    {
+                        if (hasRange && !(rangeStart == 0 && rangeEnd == 0))
+                        {
+                            long fullLen = rangeEnd - rangeStart + 1;
+                            int shortLen = (int)Math.Min(500L, fullLen);
+                            string h = string.Format(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {0}-{1}/{2}\r\nContent-Length: {3}\r\nConnection: close\r\n\r\n",
+                                rangeStart, rangeEnd, _payload.Length, shortLen);
+                            byte[] hb = Encoding.ASCII.GetBytes(h);
+                            ns.Write(hb, 0, hb.Length);
+                            ns.Write(_payload, (int)rangeStart, shortLen);
+                            ns.Flush();
+                            return;
+                        }
+                        if (hasRange && rangeStart == 0 && rangeEnd == 0)
+                        {
+                            string hp = string.Format(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-0/{0}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                                _payload.Length);
+                            byte[] hpb = Encoding.ASCII.GetBytes(hp);
+                            ns.Write(hpb, 0, hpb.Length);
+                            ns.Write(_payload, 0, 1);
+                            ns.Flush();
+                            return;
+                        }
+                        string hfull = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + _payload.Length + "\r\nConnection: close\r\n\r\n";
+                        byte[] hfb = Encoding.ASCII.GetBytes(hfull);
+                        ns.Write(hfb, 0, hfb.Length);
+                        ns.Write(_payload, 0, _payload.Length);
+                        ns.Flush();
+                        return;
+                    }
+
+                    if (_mode == "corrupt_seam_once")
+                    {
+                        int len = (int)(rangeEnd - rangeStart + 1);
+                        string h = string.Format(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {0}-{1}/{2}\r\nContent-Length: {3}\r\nConnection: close\r\n\r\n",
+                            rangeStart, rangeEnd, _payload.Length, len);
+                        byte[] hb = Encoding.ASCII.GetBytes(h);
+                        ns.Write(hb, 0, hb.Length);
+                        if (rangeStart > 0 && Interlocked.CompareExchange(ref _corruptInjected, 1, 0) == 0)
+                        {
+                            byte[] copy = new byte[len];
+                            Array.Copy(_payload, (int)rangeStart, copy, 0, len);
+                            copy[0] ^= 0xFF;
+                            ns.Write(copy, 0, len);
+                        }
+                        else
+                        {
+                            ns.Write(_payload, (int)rangeStart, len);
+                        }
+                        ns.Flush();
+                        return;
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                _running = false;
+                try { _listener.Stop(); } catch { }
+            }
+        }
+
+        private static string RunCorruptionPreventionMatrixTest()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+
+            // 1. HTML response saved as .rar must fail cleanly.
+            using (CorruptionScenarioServer srvHtml = new CorruptionScenarioServer(new byte[1024], "html"))
+            {
+                string outHtml = Path.Combine(baseDir, "c32_html.rar");
+                DeleteTestArtefact(outHtml);
+                DownloadItem item = DownloadAndReturn(srvHtml.UrlFor("/game.rar"), "game.rar", outHtml, 4, 0);
+                DeleteTestArtefact(outHtml);
+                if (item.Status != "Error")
+                    return "HTML interstitial for .rar ended as " + item.Status + " instead of Error";
+            }
+
+            // 2. Strong ETag drift mid-download must reject 206 and fail rather than stitch two versions.
+            byte[] driftData = new byte[1024 * 1024];
+            new Random(901).NextBytes(driftData);
+            using (CorruptionScenarioServer srvDrift = new CorruptionScenarioServer(driftData, "etag_drift"))
+            {
+                string outDrift = Path.Combine(baseDir, "c32_drift.bin");
+                DeleteTestArtefact(outDrift);
+                DownloadItem item = DownloadAndReturn(srvDrift.UrlFor("/drift.bin"), "drift.bin", outDrift, 4, 0);
+                DeleteTestArtefact(outDrift);
+                if (item.Status != "Error")
+                    return "strong ETag drift ended as " + item.Status + " instead of Error";
+            }
+
+            // 3. Truncated Content-Length on 206 must trigger fallback & strict Content-Range parse checks.
+            long s0, e0, t0;
+            if (DownloadRunner.TryParseContentRange("bytes 0-*/100", out s0, out e0, out t0))
+                return "TryParseContentRange accepted wildcard end";
+            if (DownloadRunner.TryParseContentRange("bytes 10-5/100", out s0, out e0, out t0))
+                return "TryParseContentRange accepted inverted range";
+
+            byte[] clData = new byte[1024 * 1024];
+            new Random(902).NextBytes(clData);
+            string clExpectedSha = Sha256Hex(clData);
+            using (CorruptionScenarioServer srvBadCl = new CorruptionScenarioServer(clData, "bad_cl"))
+            {
+                string outCl = Path.Combine(baseDir, "c32_badcl.bin");
+                DeleteTestArtefact(outCl);
+                DownloadItem item = DownloadAndReturn(srvBadCl.UrlFor("/badcl.bin"), "badcl.bin", outCl, 4, 0);
+                string actualSha = File.Exists(outCl) ? Sha256Hex(File.ReadAllBytes(outCl)) : "(missing)";
+                DeleteTestArtefact(outCl);
+                if (item.Status != "Completed" || actualSha != clExpectedSha || srvBadCl.NonRangeRequests == 0)
+                    return "bad Content-Length 206 did not safely fall back to clean single-stream (status=" + item.Status + ", nonRange=" + srvBadCl.NonRangeRequests + ")";
+            }
+
+            // 4. Archive & HTML structural checks in FileIntegrity.ValidateCompletedBinary.
+            string prob;
+            string pHtmlRar = Path.Combine(baseDir, "c32_fake.rar");
+            File.WriteAllText(pHtmlRar, "<!DOCTYPE html><html><body>Cloudflare block</body></html>");
+            bool okHtmlRar = FileIntegrity.ValidateCompletedBinary(pHtmlRar, out prob);
+            File.Delete(pHtmlRar);
+            if (okHtmlRar) return "ValidateCompletedBinary accepted HTML saved as .rar";
+
+            string pTruncZip = Path.Combine(baseDir, "c32_trunc.zip");
+            byte[] truncZip = new byte[128];
+            truncZip[0] = 0x50; truncZip[1] = 0x4B; truncZip[2] = 0x03; truncZip[3] = 0x04;
+            File.WriteAllBytes(pTruncZip, truncZip);
+            bool okTruncZip = FileIntegrity.ValidateCompletedBinary(pTruncZip, out prob);
+            File.Delete(pTruncZip);
+            if (okTruncZip) return "ValidateCompletedBinary accepted truncated PK0304 .zip without EOCD";
+
+            string pBad7z = Path.Combine(baseDir, "c32_bad.7z");
+            byte[] bad7z = new byte[64];
+            bad7z[0] = 0x37; bad7z[1] = 0x7A; bad7z[2] = 0xBC; bad7z[3] = 0xAF; bad7z[4] = 0x27; bad7z[5] = 0x1C;
+            File.WriteAllBytes(pBad7z, bad7z);
+            bool okBad7z = FileIntegrity.ValidateCompletedBinary(pBad7z, out prob);
+            File.Delete(pBad7z);
+            if (okBad7z) return "ValidateCompletedBinary accepted corrupt .7z header";
+
+            string pBadRar = Path.Combine(baseDir, "c32_bad.rar");
+            byte[] badRar = new byte[40];
+            badRar[0] = 0x52; badRar[1] = 0x61; badRar[2] = 0x72; badRar[3] = 0x21;
+            badRar[4] = 0x1A; badRar[5] = 0x07; badRar[6] = 0x01; badRar[7] = 0x00;
+            badRar[8] = 0xDE; badRar[9] = 0xAD; badRar[10] = 0xBE; badRar[11] = 0xEF;
+            badRar[12] = 0x10;
+            File.WriteAllBytes(pBadRar, badRar);
+            bool okBadRar = FileIntegrity.ValidateCompletedBinary(pBadRar, out prob);
+            File.Delete(pBadRar);
+            if (okBadRar) return "ValidateCompletedBinary accepted RAR5 with invalid header CRC";
+
+            string pValidZip = Path.Combine(baseDir, "c32_valid.zip");
+            DeleteTestArtefact(pValidZip);
+            using (System.IO.Compression.ZipArchive za = System.IO.Compression.ZipFile.Open(pValidZip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                System.IO.Compression.ZipArchiveEntry e = za.CreateEntry("hello.txt");
+                using (StreamWriter sw = new StreamWriter(e.Open())) sw.Write("hyperfetch");
+            }
+            bool okValidZip = FileIntegrity.ValidateCompletedBinary(pValidZip, out prob);
+            File.Delete(pValidZip);
+            if (!okValidZip) return "ValidateCompletedBinary rejected valid ZipArchive: " + prob;
+
+            string pRandZip = Path.Combine(baseDir, "c32_rand.zip");
+            byte[] randZip = new byte[4096];
+            new Random(903).NextBytes(randZip);
+            randZip[0] = 0x01;
+            File.WriteAllBytes(pRandZip, randZip);
+            bool okRandZip = FileIntegrity.ValidateCompletedBinary(pRandZip, out prob);
+            File.Delete(pRandZip);
+            if (!okRandZip) return "ValidateCompletedBinary rejected synthetic non-PK .zip: " + prob;
+
+            // 5. Rapid Pause + immediate second DownloadRunner.Start() on the same file must serialize safely.
+            byte[] raceData = new byte[2 * 1024 * 1024];
+            new Random(904).NextBytes(raceData);
+            string raceExpected = Sha256Hex(raceData);
+            using (FeatureServer srvRace = new FeatureServer(0, raceData, null, "\"v-race\""))
+            {
+                srvRace.MaxBytesPerResponse = 65536;
+                string outRace = Path.Combine(baseDir, "c32_race.bin");
+                DeleteTestArtefact(outRace);
+
+                DownloadItem item = new DownloadItem
+                {
+                    Url = srvRace.UrlFor("/race.bin"),
+                    FileName = "race.bin",
+                    SavePath = outRace,
+                    Category = "Programs",
+                    MaxConnections = 4
+                };
+                DownloadRunner r1 = new DownloadRunner(item, null);
+                r1.Start();
+                Thread.Sleep(120);
+                r1.Pause();
+
+                DownloadRunner r2 = new DownloadRunner(item, null);
+                r2.Start();
+                while (r1.IsRunning || r2.IsRunning) Thread.Sleep(30);
+
+                string actualSha = File.Exists(outRace) ? Sha256Hex(File.ReadAllBytes(outRace)) : "(missing)";
+                DeleteTestArtefact(outRace);
+                if (item.Status != "Completed" || actualSha != raceExpected)
+                    return "rapid pause/resume race failed (status=" + item.Status + ", err=" + item.ErrorMessage + ")";
+            }
+
+            // 6. Post-download seam spot-check detects 1-byte segment corruption and auto-repairs.
+            byte[] seamData = new byte[1024 * 1024];
+            new Random(905).NextBytes(seamData);
+            string seamExpected = Sha256Hex(seamData);
+            using (CorruptionScenarioServer srvSeam = new CorruptionScenarioServer(seamData, "corrupt_seam_once"))
+            {
+                string outSeam = Path.Combine(baseDir, "c32_seam.bin");
+                DeleteTestArtefact(outSeam);
+
+                DownloadItem item = new DownloadItem
+                {
+                    Url = srvSeam.UrlFor("/seam.bin"),
+                    FileName = "seam.bin",
+                    SavePath = outSeam,
+                    Category = "Programs",
+                    MaxConnections = 4
+                };
+                DownloadRunner runner = new DownloadRunner(item, null);
+                runner.ForcePostSpotCheck = true;
+                runner.Start();
+                while (runner.IsRunning) Thread.Sleep(30);
+
+                string actualSha = File.Exists(outSeam) ? Sha256Hex(File.ReadAllBytes(outSeam)) : "(missing)";
+                DeleteTestArtefact(outSeam);
+                if (item.Status != "Completed" || actualSha != seamExpected)
+                    return "post-download seam auto-repair failed (status=" + item.Status + ", err=" + item.ErrorMessage + ")";
+            }
+
+            return null;
+        }
+
+        private static string RunIntegrityOptimizationTest(out string info)
+        {
+            info = "";
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+
+            byte[] data = new byte[4 * 1024 * 1024];
+            new Random(906).NextBytes(data);
+            string expectedSha;
+            using (SHA256Managed swSha = new SHA256Managed())
+            {
+                expectedSha = FormatUtils.ToHex(swSha.ComputeHash(data));
+            }
+
+            string path = Path.Combine(baseDir, "c33_opt.bin");
+            DeleteTestArtefact(path);
+            File.WriteAllBytes(path, data);
+
+            string fastSha;
+            string prob;
+            bool ok = FileHasher.ComputeSha256AndVerify(path, null, out fastSha, out prob);
+            if (!ok || !string.Equals(fastSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                DeleteTestArtefact(path);
+                return "fast SHA-256 mismatch: expected=" + expectedSha + ", actual=" + fastSha;
+            }
+
+            bool sparseSupported = false;
+            bool sparseAfterSet = false;
+            bool sparseAfterClear = false;
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                sparseSupported = DownloadRunner.TrySetSparse(fs, true);
+                if (sparseSupported)
+                {
+                    sparseAfterSet = (File.GetAttributes(path) & FileAttributes.SparseFile) != 0;
+                    DownloadRunner.TrySetSparse(fs, false);
+                    sparseAfterClear = (File.GetAttributes(path) & FileAttributes.SparseFile) != 0;
+                }
+            }
+
+            string afterSha = Sha256Hex(File.ReadAllBytes(path));
+            DeleteTestArtefact(path);
+            if (afterSha != expectedSha)
+                return "TrySetSparse modified file bytes";
+            if (sparseSupported && (!sparseAfterSet || sparseAfterClear))
+                return "sparse attribute toggle failed (set=" + sparseAfterSet + ", stillSparseAfterClear=" + sparseAfterClear + ")";
+
+            info = "sha256=match sparseSupported=" + sparseSupported;
             return null;
         }
     }

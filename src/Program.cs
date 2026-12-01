@@ -28,6 +28,11 @@ namespace HyperFetch
                 SecurityProtocolType.Tls12 |
                 SecurityProtocolType.Tls11 |
                 SecurityProtocolType.Tls;
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; // Tls13 when supported by OS
+            }
+            catch { }
             ServicePointManager.DefaultConnectionLimit = 128;
             ServicePointManager.Expect100Continue = false;
             ServicePointManager.UseNagleAlgorithm = false;

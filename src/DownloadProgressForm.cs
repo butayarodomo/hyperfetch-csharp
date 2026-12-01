@@ -1140,7 +1140,7 @@ namespace HyperFetch
 
             bool canPause = _item.Status != "Completed";
             if (_btnPauseResume.Enabled != canPause) _btnPauseResume.Enabled = canPause;
-            bool isRunning = (_item.Status == "Downloading" || _item.Status == "Connecting");
+            bool isRunning = (_item.Status == "Downloading" || _item.Status == "Connecting" || _item.Status == "Verifying");
             string prText = isRunning ? "Pause" : "Resume";
             _btnPauseResume.IconName = isRunning ? "pause" : "play";
             DarkTheme.SetControlText(_btnPauseResume, prText);

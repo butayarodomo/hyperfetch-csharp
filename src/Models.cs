@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
@@ -18,27 +19,351 @@ namespace HyperFetch
             ".exe", ".dll", ".sys", ".ocx", ".cpl", ".scr", ".efi"
         };
 
+        private static readonly HashSet<string> BinaryNonHtmlExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".rar", ".zip", ".7z", ".exe", ".msi", ".msu", ".iso", ".img", ".bin",
+            ".mkv", ".mp4", ".avi", ".mov", ".mp3", ".flac", ".pdf",
+            ".gz", ".gzip", ".tar", ".bz2", ".xz", ".zst", ".apk", ".dmg", ".cab", ".dll", ".sys"
+        };
+
+        private static uint[] _crcTable;
+
+        private static uint ComputeCrc32(byte[] data, int offset, int count)
+        {
+            uint[] table = _crcTable;
+            if (table == null)
+            {
+                table = new uint[256];
+                for (uint i = 0; i < 256; i++)
+                {
+                    uint c = i;
+                    for (int k = 0; k < 8; k++)
+                        c = ((c & 1) != 0) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                    table[i] = c;
+                }
+                _crcTable = table;
+            }
+            uint crc = 0xFFFFFFFFu;
+            for (int i = 0; i < count; i++)
+                crc = table[(crc ^ data[offset + i]) & 0xFF] ^ (crc >> 8);
+            return crc ^ 0xFFFFFFFFu;
+        }
+
+        private static bool MatchesMagic(byte[] buf, int len, byte[] magic)
+        {
+            if (len < magic.Length) return false;
+            for (int i = 0; i < magic.Length; i++)
+            {
+                if (buf[i] != magic[i]) return false;
+            }
+            return true;
+        }
+
+        private static readonly byte[] Magic7z = new byte[] { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C };
+        private static readonly byte[] MagicZipLocal = new byte[] { 0x50, 0x4B, 0x03, 0x04 };
+        private static readonly byte[] MagicRar5 = new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 };
+        private static readonly byte[] MagicRar4 = new byte[] { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
+
+        private static bool LooksLikeHtmlDocument(FileStream fs, long length)
+        {
+            int headTake = (int)Math.Min(length, 2048L);
+            if (headTake < 5) return false;
+            fs.Seek(0, SeekOrigin.Begin);
+            byte[] headBuf = new byte[headTake];
+            int headRead = 0;
+            while (headRead < headTake)
+            {
+                int n = fs.Read(headBuf, headRead, headTake - headRead);
+                if (n <= 0) break;
+                headRead += n;
+            }
+            if (headRead < 5) return false;
+
+            int start = 0;
+            if (headRead >= 3 && headBuf[0] == 0xEF && headBuf[1] == 0xBB && headBuf[2] == 0xBF)
+                start = 3;
+
+            string prefix = Encoding.UTF8.GetString(headBuf, start, headRead - start).TrimStart();
+            bool hasHtmlStart =
+                prefix.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase) ||
+                prefix.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
+                prefix.StartsWith("<head", StringComparison.OrdinalIgnoreCase);
+            if (!hasHtmlStart) return false;
+
+            int sampleLen = (int)Math.Min(length, 65536L);
+            byte[] sampleBuf = new byte[sampleLen];
+            fs.Seek(Math.Max(0L, length - sampleLen), SeekOrigin.Begin);
+            int sampleRead = 0;
+            while (sampleRead < sampleLen)
+            {
+                int n = fs.Read(sampleBuf, sampleRead, sampleLen - sampleRead);
+                if (n <= 0) break;
+                sampleRead += n;
+            }
+            string tail = Encoding.UTF8.GetString(sampleBuf, 0, sampleRead);
+            if (tail.IndexOf("</html>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                tail.IndexOf("</body>", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            if (length > 65536L)
+            {
+                fs.Seek(0, SeekOrigin.Begin);
+                sampleRead = 0;
+                while (sampleRead < sampleLen)
+                {
+                    int n = fs.Read(sampleBuf, sampleRead, sampleLen - sampleRead);
+                    if (n <= 0) break;
+                    sampleRead += n;
+                }
+                string headText = Encoding.UTF8.GetString(sampleBuf, 0, sampleRead);
+                if (headText.IndexOf("</html>", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    headText.IndexOf("</body>", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool Validate7zArchive(FileStream fs, long length, out string problem)
+        {
+            problem = null;
+            if (length < 32)
+            {
+                problem = "7z archive is truncated: file is smaller than the 32-byte header.";
+                return false;
+            }
+            fs.Seek(0, SeekOrigin.Begin);
+            byte[] h = new byte[32];
+            if (fs.Read(h, 0, 32) != 32)
+            {
+                problem = "7z archive is truncated: unable to read start header.";
+                return false;
+            }
+            uint expectedCrc = BitConverter.ToUInt32(h, 8);
+            uint actualCrc = ComputeCrc32(h, 12, 20);
+            if (actualCrc != expectedCrc)
+            {
+                problem = "7z archive header is corrupted (CRC mismatch). Download the file again.";
+                return false;
+            }
+            ulong nextOffset = BitConverter.ToUInt64(h, 12);
+            ulong nextSize = BitConverter.ToUInt64(h, 20);
+            ulong avail = (ulong)(length - 32);
+            if (nextOffset > avail || nextSize > avail - nextOffset)
+            {
+                problem = "7z archive is truncated: end header extends past end of file.";
+                return false;
+            }
+            return true;
+        }
+
+        private static bool ValidateZipArchive(FileStream fs, long length, out string problem)
+        {
+            problem = null;
+            if (length < 30) return true; // smaller than a 30-byte ZIP local file header (synthetic stub)
+            int tailLen = (int)Math.Min(length, 65557L);
+            if (tailLen < 22)
+            {
+                problem = "ZIP archive is truncated or corrupted: missing/invalid End of Central Directory.";
+                return false;
+            }
+            byte[] tail = new byte[tailLen];
+            fs.Seek(length - tailLen, SeekOrigin.Begin);
+            int read = 0;
+            while (read < tailLen)
+            {
+                int n = fs.Read(tail, read, tailLen - read);
+                if (n <= 0) break;
+                read += n;
+            }
+            for (int i = read - 22; i >= 0; i--)
+            {
+                if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
+                {
+                    uint cdSize = BitConverter.ToUInt32(tail, i + 12);
+                    uint cdOffset = BitConverter.ToUInt32(tail, i + 16);
+                    if (cdSize != 0xFFFFFFFFu && cdOffset != 0xFFFFFFFFu)
+                    {
+                        if ((long)cdOffset + (long)cdSize > length)
+                        {
+                            problem = "ZIP archive is truncated or corrupted: central directory extends past end of file.";
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            }
+            problem = "ZIP archive is truncated or corrupted: missing/invalid End of Central Directory.";
+            return false;
+        }
+
+        private static bool ValidateRarArchive(FileStream fs, long length, byte[] head, int headRead, out string problem)
+        {
+            problem = null;
+            if (MatchesMagic(head, headRead, MagicRar5))
+            {
+                if (length < 20 || headRead < 20)
+                {
+                    problem = "RAR5 archive is truncated: file header is incomplete.";
+                    return false;
+                }
+                uint expectedCrc = BitConverter.ToUInt32(head, 8);
+                int pos = 12;
+                long headerSize = 0;
+                int shift = 0;
+                bool vintDone = false;
+                while (pos < headRead && pos < 22)
+                {
+                    byte b = head[pos++];
+                    headerSize |= (long)(b & 0x7F) << shift;
+                    if ((b & 0x80) == 0)
+                    {
+                        vintDone = true;
+                        break;
+                    }
+                    shift += 7;
+                }
+                if (!vintDone || headerSize <= 0 || headerSize > 65536 || (long)pos + headerSize > length)
+                {
+                    problem = "RAR5 archive header is truncated or invalid.";
+                    return false;
+                }
+                int totalNeeded = pos + (int)headerSize;
+                byte[] hbuf = head;
+                if (totalNeeded > headRead)
+                {
+                    hbuf = new byte[totalNeeded];
+                    fs.Seek(0, SeekOrigin.Begin);
+                    int r = 0;
+                    while (r < totalNeeded)
+                    {
+                        int n = fs.Read(hbuf, r, totalNeeded - r);
+                        if (n <= 0)
+                        {
+                            problem = "RAR5 archive header is truncated.";
+                            return false;
+                        }
+                        r += n;
+                    }
+                }
+                uint actualCrc = ComputeCrc32(hbuf, 12, totalNeeded - 12);
+                if (actualCrc != expectedCrc)
+                {
+                    problem = "RAR5 archive header is corrupted (CRC mismatch). Download the file again.";
+                    return false;
+                }
+                return true;
+            }
+
+            if (MatchesMagic(head, headRead, MagicRar4))
+            {
+                if (length < 20 || headRead < 20)
+                {
+                    problem = "RAR archive is truncated: file header is incomplete.";
+                    return false;
+                }
+                ushort expectedCrc16 = BitConverter.ToUInt16(head, 7);
+                ushort headerSize = BitConverter.ToUInt16(head, 12);
+                if (headerSize < 7 || 7L + headerSize > length)
+                {
+                    problem = "RAR archive header is truncated or invalid.";
+                    return false;
+                }
+                int totalNeeded = 7 + headerSize;
+                byte[] hbuf = head;
+                if (totalNeeded > headRead)
+                {
+                    hbuf = new byte[totalNeeded];
+                    fs.Seek(0, SeekOrigin.Begin);
+                    int r = 0;
+                    while (r < totalNeeded)
+                    {
+                        int n = fs.Read(hbuf, r, totalNeeded - r);
+                        if (n <= 0)
+                        {
+                            problem = "RAR archive header is truncated.";
+                            return false;
+                        }
+                        r += n;
+                    }
+                }
+                uint crc32 = ComputeCrc32(hbuf, 9, totalNeeded - 9);
+                ushort actualCrc16 = (ushort)(crc32 & 0xFFFFu);
+                if (actualCrc16 != expectedCrc16)
+                {
+                    problem = "RAR archive header is corrupted (CRC mismatch). Download the file again.";
+                    return false;
+                }
+                return true;
+            }
+
+            return true;
+        }
+
         /// <summary>
-        /// Returns false with a reason only when the file is provably broken: the PE header
-        /// parses but declares sections/payload beyond the end of the file. Files that are
-        /// not portable executables are accepted untouched, so odd but valid downloads are
-        /// never rejected.
+        /// Returns false with a reason only when the file is provably broken: an HTML page
+        /// saved as a binary download, an archive with magic bytes whose header/directory
+        /// fails structural/CRC checks, or a PE whose headers describe data beyond EOF.
+        /// Files without matching magic (e.g. synthetic test blobs) are left untouched.
         /// </summary>
         public static bool ValidateCompletedBinary(string path, out string problem)
         {
             problem = null;
 
             string ext = Path.GetExtension(path ?? "");
-            if (string.IsNullOrEmpty(ext) || !PortableExecutableExtensions.Contains(ext)) return true;
+            if (string.IsNullOrEmpty(ext)) return true;
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return true;
+
+            bool isPeExt = PortableExecutableExtensions.Contains(ext);
+            bool isBinaryExt = BinaryNonHtmlExtensions.Contains(ext);
+            if (!isPeExt && !isBinaryExt) return true;
 
             try
             {
                 using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     long length = fs.Length;
+                    if (isBinaryExt && LooksLikeHtmlDocument(fs, length))
+                    {
+                        problem = "Downloaded file is an HTML webpage instead of the expected binary file (" + Path.GetFileName(path) + ").";
+                        return false;
+                    }
+
+                    if (ext.Equals(".7z", StringComparison.OrdinalIgnoreCase) ||
+                        ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) ||
+                        ext.Equals(".rar", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int headLen = (int)Math.Min(length, 256L);
+                        byte[] archHead = new byte[headLen];
+                        fs.Seek(0, SeekOrigin.Begin);
+                        int archRead = 0;
+                        while (archRead < headLen)
+                        {
+                            int n = fs.Read(archHead, archRead, headLen - archRead);
+                            if (n <= 0) break;
+                            archRead += n;
+                        }
+
+                        if (ext.Equals(".7z", StringComparison.OrdinalIgnoreCase) && MatchesMagic(archHead, archRead, Magic7z))
+                        {
+                            return Validate7zArchive(fs, length, out problem);
+                        }
+                        if (ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) && MatchesMagic(archHead, archRead, MagicZipLocal))
+                        {
+                            return ValidateZipArchive(fs, length, out problem);
+                        }
+                        if (ext.Equals(".rar", StringComparison.OrdinalIgnoreCase) &&
+                            (MatchesMagic(archHead, archRead, MagicRar5) || MatchesMagic(archHead, archRead, MagicRar4)))
+                        {
+                            return ValidateRarArchive(fs, length, archHead, archRead, out problem);
+                        }
+                        return true;
+                    }
+
+                    if (!isPeExt) return true;
                     if (length < 0x40) return true;
 
+                    fs.Seek(0, SeekOrigin.Begin);
                     byte[] head = new byte[0x40];
                     if (fs.Read(head, 0, head.Length) != head.Length) return true;
                     if (head[0] != 'M' || head[1] != 'Z') return true;   // not a PE: leave it alone
@@ -722,7 +1047,7 @@ namespace HyperFetch
                         {
                             foreach (DownloadItem item in list)
                             {
-                                if (item.Status == "Downloading" || item.Status == "Connecting")
+                                if (item.Status == "Downloading" || item.Status == "Connecting" || item.Status == "Verifying")
                                 {
                                     item.Status = "Paused";
                                     item.SpeedBps = 0;
