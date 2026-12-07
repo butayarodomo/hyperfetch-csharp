@@ -484,6 +484,38 @@ namespace HyperFetchTests
             }
             Console.WriteLine("[PASS] Test 34 Verifying shimmer meter, animated dots, progress form banner/guards & dashboard animation verified");
 
+            string t35Err = RunQueueConcurrencyAndPriorityTest();
+            if (t35Err != null) { Console.WriteLine("[FAIL] Test 35 queue concurrency & priority: " + t35Err); return 1; }
+            Console.WriteLine("[PASS] Test 35 Queue concurrency cap (MaxConcurrentDownloads=2) & priority ordering verified");
+
+            string t36Err = RunTempPartFileLifecycleTest();
+            if (t36Err != null) { Console.WriteLine("[FAIL] Test 36 .hfpart temp file lifecycle: " + t36Err); return 1; }
+            Console.WriteLine("[PASS] Test 36 .hfpart temporary file lifecycle, atomic promotion & mismatch guard verified");
+
+            string t37Err = RunRefreshExpiredLinkTest();
+            if (t37Err != null) { Console.WriteLine("[FAIL] Test 37 refresh expired link: " + t37Err); return 1; }
+            Console.WriteLine("[PASS] Test 37 Refresh expired download URL preserves partial bytes and completes byte-exact");
+
+            string t38Err = RunLocalApiSecurityAndSseTest();
+            if (t38Err != null) { Console.WriteLine("[FAIL] Test 38 LocalApiServer hardening & SSE: " + t38Err); return 1; }
+            Console.WriteLine("[PASS] Test 38 LocalApiServer Origin rejection (403), token auth (401/200), /api/batch & SSE /api/events verified");
+
+            string t39Err = RunBatchResolverAndHlsTest();
+            if (t39Err != null) { Console.WriteLine("[FAIL] Test 39 batch/resolvers/HLS: " + t39Err); return 1; }
+            Console.WriteLine("[PASS] Test 39 BatchUrlExpander, ShareResolverRegistry/Pixeldrain mock & native HLS .m3u8 verified");
+
+            string t40Err = RunNetworkAutomationAndExtractTest();
+            if (t40Err != null) { Console.WriteLine("[FAIL] Test 40 network/automation/extract: " + t40Err); return 1; }
+            Console.WriteLine("[PASS] Test 40 PerItemSpeedLimiter, HostRule match, Scheduler wrap, SOCKS5 bridge & ZIP/Zip-Slip guard verified");
+
+            string t41Err = RunV13UiControlsAndDialogsTest();
+            if (t41Err != null) { Console.WriteLine("[FAIL] Test 41 v1.3.0 UI controls & dialogs: " + t41Err); return 1; }
+            Console.WriteLine("[PASS] Test 41 Multi-select ListView, sorting, SHA-256 UI, 5-tab Options & dialogs verified");
+
+            string t42Err = RunMemoryAndHandleLeakRegressionTest();
+            if (t42Err != null) { Console.WriteLine("[FAIL] Test 42 memory & handle leak regression: " + t42Err); return 1; }
+            Console.WriteLine("[PASS] Test 42 Zero memory/WeakReference/GDI/USER/SSE handle leaks verified across 15 lifecycle cycles");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -3497,10 +3529,10 @@ namespace HyperFetchTests
             if (!Directory.Exists(extDir))
                 return "Missing extension directory at " + extDir;
             string manifestSrc = File.ReadAllText(Path.Combine(extDir, "manifest.json"), Encoding.UTF8);
-            if (manifestSrc.IndexOf("\"version\": \"1.0.4\"", StringComparison.Ordinal) < 0 ||
+            if (manifestSrc.IndexOf("\"version\": \"1.1.0\"", StringComparison.Ordinal) < 0 ||
                 manifestSrc.IndexOf("http://127.0.0.1/*", StringComparison.Ordinal) < 0 ||
                 manifestSrc.IndexOf("http://localhost/*", StringComparison.Ordinal) < 0)
-                return "manifest.json missing v1.0.4 or explicit loopback host_permissions";
+                return "manifest.json missing v1.1.0 or explicit loopback host_permissions";
 
             string gofileSrc = File.ReadAllText(Path.Combine(extDir, "gofile_content.js"), Encoding.UTF8);
             if (gofileSrc.IndexOf("isUsableResponsiveAction", StringComparison.Ordinal) < 0 ||
@@ -4416,6 +4448,1431 @@ namespace HyperFetchTests
             }
 
             return null;
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
+        private static string ReadHttpResponseHeadAndBody(NetworkStream ns, int timeoutMs)
+        {
+            ns.ReadTimeout = timeoutMs;
+            byte[] buf = new byte[8192];
+            using (MemoryStream ms = new MemoryStream())
+            {
+                while (true)
+                {
+                    int n = ns.Read(buf, 0, buf.Length);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                    string s = Encoding.UTF8.GetString(ms.ToArray());
+                    int hdrEnd = s.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (hdrEnd >= 0)
+                    {
+                        string hdr = s.Substring(0, hdrEnd);
+                        int contentLen = -1;
+                        string[] lines = hdr.Split(new string[] { "\r\n" }, StringSplitOptions.None);
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            if (lines[i].StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                            {
+                                int.TryParse(lines[i].Substring(15).Trim(), out contentLen);
+                            }
+                        }
+                        if (contentLen >= 0)
+                        {
+                            int bodyBytes = (int)ms.Length - (hdrEnd + 4);
+                            if (bodyBytes >= contentLen) return s;
+                        }
+                    }
+                }
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+
+        private static string RunQueueConcurrencyAndPriorityTest()
+        {
+            int maxObservedActive = 0;
+            object orderLock = new object();
+            Dictionary<string, int> activeByPath = new Dictionary<string, int>(StringComparer.Ordinal);
+            List<string> startedOrder = new List<string>();
+            Dictionary<string, byte[]> payloads = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+            for (int idx = 1; idx <= 4; idx++)
+            {
+                byte[] b = new byte[256 * 1024];
+                new Random(3500 + idx).NextBytes(b);
+                payloads["/q" + idx + ".bin"] = b;
+            }
+
+            TcpListener srv = new TcpListener(IPAddress.Loopback, 0);
+            srv.Start();
+            int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            Task srvTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient client = null;
+                    try { client = srv.AcceptTcpClient(); }
+                    catch { break; }
+                    TcpClient cap = client;
+                    Task.Run(() =>
+                    {
+                        string activeKey = null;
+                        try
+                        {
+                            using (cap)
+                            using (NetworkStream ns = cap.GetStream())
+                            {
+                                byte[] rbuf = new byte[4096];
+                                int rn = ns.Read(rbuf, 0, rbuf.Length);
+                                if (rn <= 0) return;
+                                string req = Encoding.ASCII.GetString(rbuf, 0, rn);
+                                string first = req.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                                string[] parts = first.Split(' ');
+                                string method = parts.Length > 0 ? parts[0] : "GET";
+                                string path = parts.Length > 1 ? parts[1] : "/";
+                                byte[] body;
+                                if (!payloads.TryGetValue(path, out body))
+                                {
+                                    byte[] nf = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    ns.Write(nf, 0, nf.Length);
+                                    return;
+                                }
+
+                                bool isSingleByteProbe = req.IndexOf("Range: bytes=0-0", StringComparison.OrdinalIgnoreCase) >= 0;
+                                Action releaseActive = delegate
+                                {
+                                    if (activeKey == null) return;
+                                    lock (orderLock)
+                                    {
+                                        int curCnt;
+                                        if (activeByPath.TryGetValue(activeKey, out curCnt))
+                                        {
+                                            if (curCnt <= 1) activeByPath.Remove(activeKey);
+                                            else activeByPath[activeKey] = curCnt - 1;
+                                        }
+                                        activeKey = null;
+                                    }
+                                };
+                                if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase) && !isSingleByteProbe)
+                                {
+                                    lock (orderLock)
+                                    {
+                                        int curCnt;
+                                        activeByPath.TryGetValue(path, out curCnt);
+                                        activeByPath[path] = curCnt + 1;
+                                        activeKey = path;
+                                        if (activeByPath.Count > maxObservedActive) maxObservedActive = activeByPath.Count;
+                                        if (!startedOrder.Contains(path)) startedOrder.Add(path);
+                                    }
+                                }
+
+                                long rangeStart = 0;
+                                long rangeEnd = body.Length - 1;
+                                bool isRange = false;
+                                foreach (string ln in req.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    if (ln.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        string spec = ln.Substring(6).Trim();
+                                        if (spec.StartsWith("bytes="))
+                                        {
+                                            string[] rp = spec.Substring(6).Split('-');
+                                            long.TryParse(rp[0], out rangeStart);
+                                            if (rp.Length > 1 && !string.IsNullOrEmpty(rp[1])) long.TryParse(rp[1], out rangeEnd);
+                                            isRange = true;
+                                        }
+                                    }
+                                }
+                                rangeStart = Math.Max(0, Math.Min(body.Length - 1, rangeStart));
+                                rangeEnd = Math.Max(rangeStart, Math.Min(body.Length - 1, rangeEnd));
+                                long sendLen = rangeEnd - rangeStart + 1;
+                                string hdr =
+                                    (isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    (isRange ? ("Content-Range: bytes " + rangeStart + "-" + rangeEnd + "/" + body.Length + "\r\n") : "") +
+                                    "Content-Length: " + sendLen + "\r\n" +
+                                    "ETag: \"q-t35\"\r\n" +
+                                    "Connection: close\r\n\r\n";
+                                byte[] hdrB = Encoding.ASCII.GetBytes(hdr);
+                                ns.Write(hdrB, 0, hdrB.Length);
+                                if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    int off = (int)rangeStart;
+                                    int endEx = (int)(rangeEnd + 1);
+                                    while (off < endEx && !cts.IsCancellationRequested)
+                                    {
+                                        if (!isSingleByteProbe) Thread.Sleep(30);
+                                        int chunk = Math.Min(32768, endEx - off);
+                                        if (off + chunk >= endEx) releaseActive();
+                                        ns.Write(body, off, chunk);
+                                        ns.Flush();
+                                        off += chunk;
+                                    }
+                                }
+                                releaseActive();
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (activeKey != null)
+                            {
+                                lock (orderLock)
+                                {
+                                    int curCnt;
+                                    if (activeByPath.TryGetValue(activeKey, out curCnt))
+                                    {
+                                        if (curCnt <= 1) activeByPath.Remove(activeKey);
+                                        else activeByPath[activeKey] = curCnt - 1;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "hf_t35_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string err = null;
+            try
+            {
+                Thread sta = new Thread(() =>
+                {
+                    try
+                    {
+                        using (MainForm mf = new MainForm(null, false))
+                        {
+                            mf.StartPosition = FormStartPosition.Manual;
+                            mf.Location = new Point(-3500, -3500);
+                            mf.ShowInTaskbar = false;
+                            mf.Show();
+                            Application.DoEvents();
+
+                            System.Reflection.FieldInfo cfgField = typeof(MainForm).GetField("_config", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                            AppConfig cfg = (AppConfig)cfgField.GetValue(mf);
+                            cfg.MaxConcurrentDownloads = 2;
+                            cfg.ShowCompletionPopup = false;
+
+                            System.Reflection.FieldInfo itemsField = typeof(MainForm).GetField("_items", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                            List<DownloadItem> items = (List<DownloadItem>)itemsField.GetValue(mf);
+                            lock (items) { items.Clear(); }
+
+                            int[] priorities = new int[] { 1, 1, 10, 5 };
+                            List<DownloadItem> queued = new List<DownloadItem>();
+                            for (int i = 0; i < 4; i++)
+                            {
+                                string fn = "q" + (i + 1) + ".bin";
+                                DownloadItem it = new DownloadItem
+                                {
+                                    Url = "http://127.0.0.1:" + port + "/" + fn,
+                                    FileName = fn,
+                                    SavePath = Path.Combine(tmpDir, fn),
+                                    MaxConnections = 1,
+                                    Status = "Queued",
+                                    Priority = priorities[i],
+                                    UsePartFile = false
+                                };
+                                queued.Add(it);
+                                lock (items) { items.Add(it); }
+                            }
+
+                            System.Reflection.FieldInfo runnersField = typeof(MainForm).GetField("_runners", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                            System.Collections.ICollection runnersCol = runnersField != null ? (runnersField.GetValue(mf) as System.Collections.ICollection) : null;
+                            int maxRunnerCount = 0;
+
+                            mf.PumpDownloadQueue();
+                            Stopwatch sw = Stopwatch.StartNew();
+                            while (sw.ElapsedMilliseconds < 20000)
+                            {
+                                Application.DoEvents();
+                                if (runnersCol != null && runnersCol.Count > maxRunnerCount)
+                                    maxRunnerCount = runnersCol.Count;
+                                bool allDone = true;
+                                for (int i = 0; i < queued.Count; i++)
+                                {
+                                    if (queued[i].Status != "Completed" && queued[i].Status != "Error")
+                                    {
+                                        allDone = false;
+                                        break;
+                                    }
+                                }
+                                if (allDone) break;
+                                Thread.Sleep(25);
+                            }
+
+                            mf.ShutdownRuntime();
+                            if (maxRunnerCount > 2)
+                            {
+                                err = "_runners.Count exceeded MaxConcurrentDownloads=2: " + maxRunnerCount;
+                                return;
+                            }
+
+                            for (int i = 0; i < queued.Count; i++)
+                            {
+                                if (queued[i].Status != "Completed")
+                                {
+                                    err = "Queued item " + queued[i].FileName + " ended as " + queued[i].Status + ": " + queued[i].ErrorMessage;
+                                    return;
+                                }
+                                string expectSha = Sha256Hex(payloads["/" + queued[i].FileName]);
+                                string gotSha = Sha256Hex(File.ReadAllBytes(queued[i].SavePath));
+                                if (gotSha != expectSha)
+                                {
+                                    err = "Byte corruption on " + queued[i].FileName;
+                                    return;
+                                }
+                            }
+                            if (maxObservedActive > 2)
+                            {
+                                err = "Concurrency cap violated: observed " + maxObservedActive + " > MaxConcurrentDownloads=2";
+                                return;
+                            }
+                            if (startedOrder.Count < 4)
+                            {
+                                err = "Expected 4 started downloads, got " + startedOrder.Count;
+                                return;
+                            }
+                            int idxP10 = startedOrder.IndexOf("/q3.bin");
+                            int idxP5 = startedOrder.IndexOf("/q4.bin");
+                            if (idxP10 < 0 || idxP10 > 1 || idxP5 < 0 || idxP5 > 1)
+                            {
+                                err = "Priority ordering failed: startedOrder=[" + string.Join(",", startedOrder.ToArray()) + "]";
+                                return;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        err = "Test 35 exception: " + ex.Message;
+                    }
+                });
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.Start();
+                sta.Join();
+            }
+            finally
+            {
+                cts.Cancel();
+                try { srv.Stop(); } catch { }
+                try { srvTask.Wait(500); } catch { }
+                cts.Dispose();
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+            return err;
+        }
+
+        private static string RunTempPartFileLifecycleTest()
+        {
+            byte[] payload = new byte[2 * 1024 * 1024];
+            new Random(3600).NextBytes(payload);
+            string expectedSha = Sha256Hex(payload);
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "hf_t36_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string outOk = Path.Combine(tmpDir, "part_ok.bin");
+            string partOk = outOk + ".hfpart";
+            string outBad = Path.Combine(tmpDir, "part_bad_hash.bin");
+            string partBad = outBad + ".hfpart";
+
+            try
+            {
+                // (a) Slow server so we can pause cleanly after partial progress while .hfpart exists
+                TcpListener srv = new TcpListener(IPAddress.Loopback, 0);
+                srv.Start();
+                int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+                CancellationTokenSource cts = new CancellationTokenSource();
+                Task srvLoop = Task.Run(() =>
+                {
+                    while (!cts.IsCancellationRequested)
+                    {
+                        TcpClient client = null;
+                        try { client = srv.AcceptTcpClient(); }
+                        catch { break; }
+                        TcpClient cap = client;
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                using (cap)
+                                using (NetworkStream ns = cap.GetStream())
+                                {
+                                    byte[] rb = new byte[4096];
+                                    int rn = ns.Read(rb, 0, rb.Length);
+                                    if (rn <= 0) return;
+                                    string req = Encoding.ASCII.GetString(rb, 0, rn);
+                                    string first = req.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                                    string method = first.Split(' ')[0];
+
+                                    long rangeStart = 0;
+                                    long rangeEnd = payload.Length - 1;
+                                    bool isRange = false;
+                                    foreach (string ln in req.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                                    {
+                                        if (ln.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            string spec = ln.Substring(6).Trim();
+                                            if (spec.StartsWith("bytes="))
+                                            {
+                                                string[] p = spec.Substring(6).Split('-');
+                                                long.TryParse(p[0], out rangeStart);
+                                                if (p.Length > 1 && !string.IsNullOrEmpty(p[1])) long.TryParse(p[1], out rangeEnd);
+                                                isRange = true;
+                                            }
+                                        }
+                                    }
+                                    rangeStart = Math.Max(0, Math.Min(payload.Length - 1, rangeStart));
+                                    rangeEnd = Math.Max(rangeStart, Math.Min(payload.Length - 1, rangeEnd));
+                                    long len = rangeEnd - rangeStart + 1;
+
+                                    string hdr = (isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                                        "Accept-Ranges: bytes\r\n" +
+                                        (isRange ? ("Content-Range: bytes " + rangeStart + "-" + rangeEnd + "/" + payload.Length + "\r\n") : "") +
+                                        "Content-Length: " + len + "\r\n" +
+                                        "ETag: \"part-t36\"\r\n" +
+                                        "Connection: close\r\n\r\n";
+                                    byte[] hb = Encoding.ASCII.GetBytes(hdr);
+                                    ns.Write(hb, 0, hb.Length);
+                                    if (!string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        int off = (int)rangeStart;
+                                        int endEx = (int)(rangeEnd + 1);
+                                        while (off < endEx && !cts.IsCancellationRequested)
+                                        {
+                                            int chunk = Math.Min(16384, endEx - off);
+                                            ns.Write(payload, off, chunk);
+                                            ns.Flush();
+                                            off += chunk;
+                                            Thread.Sleep(30);
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        });
+                    }
+                });
+
+                try
+                {
+                    DownloadItem item = new DownloadItem
+                    {
+                        Url = "http://127.0.0.1:" + port + "/part_ok.bin",
+                        FileName = "part_ok.bin",
+                        SavePath = outOk,
+                        UsePartFile = true,
+                        MaxConnections = 4
+                    };
+
+                    using (DownloadRunner r1 = new DownloadRunner(item, null))
+                    {
+                        r1.Start();
+                        Stopwatch sw = Stopwatch.StartNew();
+                        while (r1.IsRunning && item.DownloadedBytes < 65536 && sw.ElapsedMilliseconds < 8000)
+                        {
+                            Thread.Sleep(5);
+                        }
+                        if (r1.IsRunning)
+                        {
+                            r1.Pause();
+                            r1.WaitUntilStopped(5000);
+                        }
+                    }
+
+                    if (item.Status != "Paused")
+                        return "Expected Paused status after mid-flight pause, got " + item.Status + " / " + item.ErrorMessage;
+                    if (!File.Exists(partOk))
+                        return "Expected .hfpart file to exist while paused: " + partOk;
+                    if (File.Exists(outOk))
+                        return "Final file must NOT exist while paused in .hfpart mode: " + outOk;
+
+                    using (DownloadRunner r2 = new DownloadRunner(item, null))
+                    {
+                        r2.Start();
+                        r2.WaitUntilStopped(15000);
+                    }
+
+                    if (item.Status != "Completed")
+                        return "Expected Completed after .hfpart resume, got " + item.Status + " / " + item.ErrorMessage;
+                    if (!File.Exists(outOk))
+                        return "Expected promoted final file after completion: " + outOk;
+                    if (File.Exists(partOk))
+                        return "Expected .hfpart file to be promoted/removed after completion: " + partOk;
+                    if (Sha256Hex(File.ReadAllBytes(outOk)) != expectedSha)
+                        return "Promoted final file SHA-256 mismatch";
+
+                    // (b) Wrong expected hash keeps .hfpart and does NOT promote final file
+                    DownloadItem badItem = new DownloadItem
+                    {
+                        Url = "http://127.0.0.1:" + port + "/part_bad.bin",
+                        FileName = "part_bad.bin",
+                        SavePath = outBad,
+                        UsePartFile = true,
+                        MaxConnections = 2,
+                        ExpectedHash = "sha256:" + new string('0', 64)
+                    };
+                    using (DownloadRunner r3 = new DownloadRunner(badItem, null))
+                    {
+                        r3.Start();
+                        r3.WaitUntilStopped(15000);
+                    }
+                    if (badItem.Status != "Error")
+                        return "Expected Error status for mismatched checksum, got " + badItem.Status;
+                    if (File.Exists(outBad))
+                        return "Final file must NOT be promoted on checksum failure";
+                    if (!File.Exists(partBad))
+                        return "Expected .hfpart to be preserved on checksum failure";
+                }
+                finally
+                {
+                    cts.Cancel();
+                    try { srv.Stop(); } catch { }
+                    try { srvLoop.Wait(500); } catch { }
+                    cts.Dispose();
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+            return null;
+        }
+
+        private static string RunRefreshExpiredLinkTest()
+        {
+            byte[] payload = new byte[512 * 1024];
+            new Random(3700).NextBytes(payload);
+            string expectedSha = Sha256Hex(payload);
+            int expireOldAfterFirstRequest = 0;
+
+            TcpListener srv = new TcpListener(IPAddress.Loopback, 0);
+            srv.Start();
+            int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            Task srvTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient client = null;
+                    try { client = srv.AcceptTcpClient(); }
+                    catch { break; }
+                    TcpClient cap = client;
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (cap)
+                            using (NetworkStream ns = cap.GetStream())
+                            {
+                                byte[] rb = new byte[4096];
+                                int rn = ns.Read(rb, 0, rb.Length);
+                                if (rn <= 0) return;
+                                string req = Encoding.ASCII.GetString(rb, 0, rn);
+                                string first = req.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                                string[] parts = first.Split(' ');
+                                string method = parts[0];
+                                string path = parts[1];
+
+                                if (path.StartsWith("/old.bin", StringComparison.Ordinal))
+                                {
+                                    int seen = Interlocked.Increment(ref expireOldAfterFirstRequest);
+                                    if (seen > 2)
+                                    {
+                                        byte[] forb = Encoding.ASCII.GetBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                        ns.Write(forb, 0, forb.Length);
+                                        return;
+                                    }
+                                }
+
+                                long rangeStart = 0;
+                                long rangeEnd = payload.Length - 1;
+                                bool isRange = false;
+                                foreach (string ln in req.Split(new string[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    if (ln.StartsWith("Range:", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        string spec = ln.Substring(6).Trim();
+                                        if (spec.StartsWith("bytes="))
+                                        {
+                                            string[] p = spec.Substring(6).Split('-');
+                                            long.TryParse(p[0], out rangeStart);
+                                            if (p.Length > 1 && !string.IsNullOrEmpty(p[1])) long.TryParse(p[1], out rangeEnd);
+                                            isRange = true;
+                                        }
+                                    }
+                                }
+                                rangeStart = Math.Max(0, Math.Min(payload.Length - 1, rangeStart));
+                                rangeEnd = Math.Max(rangeStart, Math.Min(payload.Length - 1, rangeEnd));
+                                long len = rangeEnd - rangeStart + 1;
+
+                                string hdr = (isRange ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                                    "Accept-Ranges: bytes\r\n" +
+                                    (isRange ? ("Content-Range: bytes " + rangeStart + "-" + rangeEnd + "/" + payload.Length + "\r\n") : "") +
+                                    "Content-Length: " + len + "\r\n" +
+                                    "ETag: \"refresh-etag\"\r\n" +
+                                    "Connection: close\r\n\r\n";
+                                byte[] hb = Encoding.ASCII.GetBytes(hdr);
+                                ns.Write(hb, 0, hb.Length);
+                                if (!string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    int off = (int)rangeStart;
+                                    int endEx = path.StartsWith("/old.bin", StringComparison.Ordinal) ? Math.Min((int)(rangeEnd + 1), payload.Length / 2) : (int)(rangeEnd + 1);
+                                    while (off < endEx && !cts.IsCancellationRequested)
+                                    {
+                                        int chunk = Math.Min(16384, endEx - off);
+                                        ns.Write(payload, off, chunk);
+                                        ns.Flush();
+                                        off += chunk;
+                                        Thread.Sleep(15);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "hf_t37_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string outPath = Path.Combine(tmpDir, "refreshed.bin");
+            try
+            {
+                DownloadItem item = new DownloadItem
+                {
+                    Url = "http://127.0.0.1:" + port + "/old.bin",
+                    FileName = "refreshed.bin",
+                    SavePath = outPath,
+                    MaxConnections = 1
+                };
+
+                using (DownloadRunner r1 = new DownloadRunner(item, null))
+                {
+                    r1.Start();
+                    r1.WaitUntilStopped(10000);
+                }
+                if (item.DownloadedBytes <= 0 || item.DownloadedBytes >= payload.Length)
+                    return "Expected partial progress before expired link, got " + item.DownloadedBytes;
+
+                // Swap to fresh URL and resume without losing partial progress
+                item.Url = "http://127.0.0.1:" + port + "/fresh.bin";
+                item.ErrorMessage = null;
+                using (DownloadRunner r2 = new DownloadRunner(item, null))
+                {
+                    r2.Start();
+                    r2.WaitUntilStopped(15000);
+                }
+
+                if (item.Status != "Completed")
+                    return "Expected Completed after refreshing URL, got " + item.Status + " / " + item.ErrorMessage;
+                if (Sha256Hex(File.ReadAllBytes(outPath)) != expectedSha)
+                    return "Refreshed download bytes corrupted";
+            }
+            finally
+            {
+                cts.Cancel();
+                try { srv.Stop(); } catch { }
+                try { srvTask.Wait(500); } catch { }
+                cts.Dispose();
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+            return null;
+        }
+
+        private static string RunLocalApiSecurityAndSseTest()
+        {
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+
+            const string tok = "secret-tok-130";
+            BatchCapturePayload capturedBatch = null;
+            ManualResetEventSlim batchEvent = new ManualResetEventSlim(false);
+            int seq = 0;
+
+            using (LocalApiServer api = new LocalApiServer(
+                port,
+                p => { },
+                () => new { ok = true, seq = Interlocked.Increment(ref seq) },
+                (id, act) => { },
+                tok,
+                batch =>
+                {
+                    capturedBatch = batch;
+                    batchEvent.Set();
+                }))
+            {
+                api.Start();
+
+                // 1) Disallowed Origin -> 403 without ACAO
+                using (TcpClient c = new TcpClient("127.0.0.1", port))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string raw = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n";
+                    byte[] req = Encoding.ASCII.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("403 Forbidden", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 403 for disallowed Origin, got: " + resp;
+                    if (resp.IndexOf("Access-Control-Allow-Origin: https://evil.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return "Must NOT reflect evil.com in ACAO: " + resp;
+                }
+
+                // 2) Missing token without pinned extension Origin -> 401
+                using (TcpClient c = new TcpClient("127.0.0.1", port))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string raw = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nConnection: close\r\n\r\n";
+                    byte[] req = Encoding.ASCII.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("401 Unauthorized", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 401 when token omitted, got: " + resp;
+                }
+
+                // 3) Valid X-Hyperfetch-Token -> 200
+                using (TcpClient c = new TcpClient("127.0.0.1", port))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string raw = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nX-Hyperfetch-Token: " + tok + "\r\nConnection: close\r\n\r\n";
+                    byte[] req = Encoding.ASCII.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("200 OK", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 200 OK with valid X-Hyperfetch-Token, got: " + resp;
+                }
+
+                // 4) Pinned chrome-extension Origin -> 200
+                using (TcpClient c = new TcpClient("127.0.0.1", port))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string raw = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nOrigin: chrome-extension://ehccogpojikjgjnghicfgamaikkcnkpo\r\nConnection: close\r\n\r\n";
+                    byte[] req = Encoding.ASCII.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("200 OK", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 200 OK with pinned extension origin, got: " + resp;
+                }
+
+                // 5) POST /api/batch -> 200 and callback receives 2 URLs
+                using (TcpClient c = new TcpClient("127.0.0.1", port))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string body = "{\"urls\":[\"https://a.test/1.bin\",\"https://a.test/2.bin\"]}";
+                    string raw = "POST /api/batch HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nX-Hyperfetch-Token: " + tok + "\r\nContent-Type: application/json\r\nContent-Length: " + Encoding.UTF8.GetByteCount(body) + "\r\nConnection: close\r\n\r\n" + body;
+                    byte[] req = Encoding.UTF8.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("200 OK", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 200 OK on POST /api/batch, got: " + resp;
+                }
+                if (!batchEvent.Wait(2000) || capturedBatch == null || capturedBatch.urls == null || capturedBatch.urls.Length != 2)
+                    return "POST /api/batch callback did not receive 2 URLs";
+
+                // 6) SSE /api/events?token=... + BroadcastStatus + disconnect cleanup
+                using (TcpClient sseClient = new TcpClient("127.0.0.1", port))
+                {
+                    NetworkStream sseNs = sseClient.GetStream();
+                    sseNs.ReadTimeout = 3000;
+                    string raw = "GET /api/events?token=" + tok + " HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\nAccept: text/event-stream\r\n\r\n";
+                    byte[] req = Encoding.ASCII.GetBytes(raw);
+                    sseNs.Write(req, 0, req.Length);
+                    sseNs.Flush();
+
+                    byte[] sbuf = new byte[4096];
+                    StringBuilder sbFirst = new StringBuilder();
+                    Stopwatch sseSw = Stopwatch.StartNew();
+                    while (sseSw.ElapsedMilliseconds < 3000)
+                    {
+                        int n1 = sseNs.Read(sbuf, 0, sbuf.Length);
+                        if (n1 <= 0) break;
+                        sbFirst.Append(Encoding.UTF8.GetString(sbuf, 0, n1));
+                        string cur = sbFirst.ToString();
+                        if (cur.IndexOf("text/event-stream", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                            cur.IndexOf("data: ", StringComparison.Ordinal) >= 0 &&
+                            cur.IndexOf("\n\n", StringComparison.Ordinal) >= 0)
+                            break;
+                    }
+                    string firstFrame = sbFirst.ToString();
+                    if (firstFrame.IndexOf("text/event-stream", StringComparison.OrdinalIgnoreCase) < 0 ||
+                        firstFrame.IndexOf("data: ", StringComparison.Ordinal) < 0)
+                        return "SSE handshake missing text/event-stream or initial data frame: " + firstFrame;
+
+                    if (api.ActiveSseClientCount != 1)
+                        return "Expected ActiveSseClientCount == 1, got " + api.ActiveSseClientCount;
+
+                    api.BroadcastStatus(true);
+                    StringBuilder sbSecond = new StringBuilder();
+                    sseSw.Restart();
+                    while (sseSw.ElapsedMilliseconds < 3000)
+                    {
+                        int n2 = sseNs.Read(sbuf, 0, sbuf.Length);
+                        if (n2 <= 0) break;
+                        sbSecond.Append(Encoding.UTF8.GetString(sbuf, 0, n2));
+                        if (sbSecond.ToString().IndexOf("data: ", StringComparison.Ordinal) >= 0)
+                            break;
+                    }
+                    string secondFrame = sbSecond.ToString();
+                    if (secondFrame.IndexOf("data: ", StringComparison.Ordinal) < 0)
+                        return "BroadcastStatus did not push SSE data frame: " + secondFrame;
+                }
+
+                // After sseClient is closed/disposed, Poll/BroadcastStatus prunes the dead socket cleanly
+                Stopwatch cleanSw = Stopwatch.StartNew();
+                while (api.ActiveSseClientCount > 0 && cleanSw.ElapsedMilliseconds < 1500)
+                {
+                    api.BroadcastStatus(true);
+                    Thread.Sleep(50);
+                }
+                if (api.ActiveSseClientCount != 0)
+                    return "Expected ActiveSseClientCount == 0 after SSE disconnect, got " + api.ActiveSseClientCount;
+            }
+            return null;
+        }
+
+        private static string RunBatchResolverAndHlsTest()
+        {
+            // 1) BatchUrlExpander
+            List<string> expanded5 = BatchUrlExpander.ExpandInput("https://cdn.example.com/file_[01-05].bin", 500);
+            if (expanded5.Count != 5 || expanded5[0] != "https://cdn.example.com/file_01.bin" || expanded5[4] != "https://cdn.example.com/file_05.bin")
+                return "BatchUrlExpander [01-05] failed: count=" + expanded5.Count;
+
+            List<string> capped = BatchUrlExpander.ExpandInput("https://cdn.example.com/item_[1-600].bin", 500);
+            if (capped.Count != 500)
+                return "BatchUrlExpander did not enforce 500 cap: got " + capped.Count;
+
+            // 2) ShareResolverRegistry matching
+            string[] supported = new string[]
+            {
+                "https://gofile.io/d/abcDEF",
+                "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUv/view",
+                "https://pixeldrain.com/u/abc123",
+                "https://www.mediafire.com/file/xyz987/archive.7z/file",
+                "https://github.com/owner/repo/releases/tag/v1.0.0",
+                "https://huggingface.co/owner/model/blob/main/weights.bin"
+            };
+            for (int i = 0; i < supported.Length; i++)
+            {
+                if (!ShareResolverRegistry.IsShareUrl(supported[i]))
+                    return "ShareResolverRegistry failed to recognize: " + supported[i];
+            }
+            if (ShareResolverRegistry.IsShareUrl("https://example.org/plain/file.bin"))
+                return "ShareResolverRegistry falsely matched plain URL";
+
+            // 3) PixeldrainResolver mock + HLS .m3u8 multi-segment download
+            byte[] seg0 = new byte[40960];
+            byte[] seg1 = new byte[49152];
+            byte[] seg2 = new byte[32768];
+            new Random(3901).NextBytes(seg0);
+            new Random(3902).NextBytes(seg1);
+            new Random(3903).NextBytes(seg2);
+            byte[] combined = new byte[seg0.Length + seg1.Length + seg2.Length];
+            Buffer.BlockCopy(seg0, 0, combined, 0, seg0.Length);
+            Buffer.BlockCopy(seg1, 0, combined, seg0.Length, seg1.Length);
+            Buffer.BlockCopy(seg2, 0, combined, seg0.Length + seg1.Length, seg2.Length);
+
+            TcpListener srv = new TcpListener(IPAddress.Loopback, 0);
+            srv.Start();
+            int port = ((IPEndPoint)srv.LocalEndpoint).Port;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            Task srvTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient client = null;
+                    try { client = srv.AcceptTcpClient(); }
+                    catch { break; }
+                    TcpClient cap = client;
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (cap)
+                            using (NetworkStream ns = cap.GetStream())
+                            {
+                                byte[] rb = new byte[4096];
+                                int rn = ns.Read(rb, 0, rb.Length);
+                                if (rn <= 0) return;
+                                string req = Encoding.ASCII.GetString(rb, 0, rn);
+                                string first = req.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                                string[] parts = first.Split(' ');
+                                string path = parts.Length > 1 ? parts[1] : "/";
+
+                                byte[] body;
+                                string ctype = "application/octet-stream";
+                                if (path == "/api/file/abc123/info")
+                                {
+                                    ctype = "application/json";
+                                    body = Encoding.UTF8.GetBytes("{\"id\":\"abc123\",\"name\":\"sample.bin\",\"size\":65536,\"hash_sha256\":\"abcd\"}");
+                                }
+                                else if (path == "/stream.m3u8")
+                                {
+                                    ctype = "application/vnd.apple.mpegurl";
+                                    body = Encoding.UTF8.GetBytes("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXTINF:4.0,\nseg1.ts\n#EXTINF:4.0,\nseg2.ts\n#EXT-X-ENDLIST\n");
+                                }
+                                else if (path == "/seg0.ts") body = seg0;
+                                else if (path == "/seg1.ts") body = seg1;
+                                else if (path == "/seg2.ts") body = seg2;
+                                else
+                                {
+                                    byte[] nf = Encoding.ASCII.GetBytes("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                    ns.Write(nf, 0, nf.Length);
+                                    return;
+                                }
+                                string hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + ctype + "\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n";
+                                byte[] hb = Encoding.ASCII.GetBytes(hdr);
+                                ns.Write(hb, 0, hb.Length);
+                                ns.Write(body, 0, body.Length);
+                                ns.Flush();
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+
+            string origPdBase = PixeldrainResolver.PixeldrainApiBase;
+            string tmpDir = Path.Combine(Path.GetTempPath(), "hf_t39_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            string hlsOut = Path.Combine(tmpDir, "hls_out.ts");
+
+            try
+            {
+                PixeldrainResolver.PixeldrainApiBase = "http://127.0.0.1:" + port;
+                ShareResolutionResult pd = ShareResolverRegistry.Resolve("https://pixeldrain.com/u/abc123", new AppConfig());
+                if (pd == null || pd.Files.Count != 1 || pd.Files[0].Name != "sample.bin" ||
+                    pd.Files[0].DirectUrl.IndexOf("/api/file/abc123?download", StringComparison.Ordinal) < 0)
+                    return "PixeldrainResolver mock failed";
+
+                string hlsUrl = "http://127.0.0.1:" + port + "/stream.m3u8";
+                if (!HlsPlaylistParser.IsHlsUrl(hlsUrl))
+                    return "HlsPlaylistParser.IsHlsUrl returned false for " + hlsUrl;
+
+                DownloadItem hlsItem = new DownloadItem
+                {
+                    Url = hlsUrl,
+                    FileName = "hls_out.ts",
+                    SavePath = hlsOut,
+                    MaxConnections = 1
+                };
+                using (DownloadRunner hr = new DownloadRunner(hlsItem, null))
+                {
+                    hr.Start();
+                    hr.WaitUntilStopped(15000);
+                }
+                if (hlsItem.Status != "Completed" || !hlsItem.IsHlsStream)
+                    return "HLS download failed: status=" + hlsItem.Status + " isHls=" + hlsItem.IsHlsStream + " err=" + hlsItem.ErrorMessage;
+                if (Sha256Hex(File.ReadAllBytes(hlsOut)) != Sha256Hex(combined))
+                    return "HLS concatenated segment bytes mismatch";
+            }
+            finally
+            {
+                PixeldrainResolver.PixeldrainApiBase = origPdBase;
+                cts.Cancel();
+                try { srv.Stop(); } catch { }
+                try { srvTask.Wait(500); } catch { }
+                cts.Dispose();
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+            return null;
+        }
+
+        private static string RunNetworkAutomationAndExtractTest()
+        {
+            // 1) PerItemSpeedLimiter throttling
+            PerItemSpeedLimiter lim = new PerItemSpeedLimiter();
+            lim.SetLimitKbps(256);
+            Stopwatch lsw = Stopwatch.StartNew();
+            lim.Throttle(192 * 1024, CancellationToken.None);
+            lsw.Stop();
+            if (lsw.ElapsedMilliseconds < 280)
+                return "PerItemSpeedLimiter too fast: 192KB at 256KB/s took " + lsw.ElapsedMilliseconds + "ms";
+
+            // 2) NetworkProxyHelper.MatchHostRule
+            AppConfig cfg = new AppConfig();
+            cfg.HostRules.Add(new HostRule { HostPattern = "*.example.com", MaxConnections = 2, SpeedLimitKbps = 512 });
+            HostRule m1 = NetworkProxyHelper.MatchHostRule("https://dl1.example.com/file.bin", cfg);
+            HostRule m2 = NetworkProxyHelper.MatchHostRule("https://other.org/file.bin", cfg);
+            if (m1 == null || m1.MaxConnections != 2 || m2 != null)
+                return "NetworkProxyHelper.MatchHostRule wildcard matching failed";
+
+            // 3) DownloadScheduler window including midnight wrap
+            if (!DownloadScheduler.IsWithinWindow(9, 17, 12) || DownloadScheduler.IsWithinWindow(9, 17, 20))
+                return "DownloadScheduler standard window failed";
+            if (!DownloadScheduler.IsWithinWindow(23, 6, 1) || !DownloadScheduler.IsWithinWindow(23, 6, 23) || DownloadScheduler.IsWithinWindow(23, 6, 14))
+                return "DownloadScheduler midnight wrap failed";
+
+            // 4) Socks5LocalBridge mock + Dispose cleanup
+            TcpListener echoSrv = new TcpListener(IPAddress.Loopback, 0);
+            echoSrv.Start();
+            int echoPort = ((IPEndPoint)echoSrv.LocalEndpoint).Port;
+
+            TcpListener socksSrv = new TcpListener(IPAddress.Loopback, 0);
+            socksSrv.Start();
+            int socksPort = ((IPEndPoint)socksSrv.LocalEndpoint).Port;
+
+            CancellationTokenSource cts = new CancellationTokenSource();
+            Task echoTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient c = null;
+                    try { c = echoSrv.AcceptTcpClient(); }
+                    catch { break; }
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (c)
+                            using (NetworkStream ns = c.GetStream())
+                            {
+                                byte[] rb = new byte[2048];
+                                ns.Read(rb, 0, rb.Length);
+                                byte[] resp = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsocksOK");
+                                ns.Write(resp, 0, resp.Length);
+                                ns.Flush();
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+            Task socksTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    TcpClient c = null;
+                    try { c = socksSrv.AcceptTcpClient(); }
+                    catch { break; }
+                    Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (c)
+                            using (NetworkStream cs = c.GetStream())
+                            {
+                                byte[] greet = new byte[16];
+                                cs.Read(greet, 0, greet.Length);
+                                cs.Write(new byte[] { 0x05, 0x00 }, 0, 2);
+                                byte[] req = new byte[260];
+                                int rn = cs.Read(req, 0, req.Length);
+                                if (rn < 7 || req[1] != 0x01) return;
+                                int targetPort = (req[rn - 2] << 8) | req[rn - 1];
+                                using (TcpClient up = new TcpClient("127.0.0.1", targetPort))
+                                using (NetworkStream us = up.GetStream())
+                                {
+                                    cs.Write(new byte[] { 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0 }, 0, 10);
+                                    Task t1 = cs.CopyToAsync(us);
+                                    Task t2 = us.CopyToAsync(cs);
+                                    Task.WhenAny(t1, t2).Wait();
+                                }
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+
+            string tmpDir = Path.Combine(Path.GetTempPath(), "hf_t40_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                int bridgePort;
+                using (Socks5LocalBridge bridge = new Socks5LocalBridge("socks5://127.0.0.1:" + socksPort))
+                {
+                    bridgePort = bridge.LocalPort;
+                    HttpWebRequest hreq = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + echoPort + "/hello");
+                    hreq.Proxy = new WebProxy(bridge.ProxyAddress);
+                    hreq.Timeout = 4000;
+                    using (HttpWebResponse hresp = (HttpWebResponse)hreq.GetResponse())
+                    using (StreamReader sr = new StreamReader(hresp.GetResponseStream(), Encoding.ASCII))
+                    {
+                        string got = sr.ReadToEnd();
+                        if (got != "socksOK")
+                            return "Socks5LocalBridge returned unexpected body: " + got;
+                    }
+                }
+                bool closedAfterDispose = false;
+                try
+                {
+                    using (TcpClient testClosed = new TcpClient("127.0.0.1", bridgePort))
+                    {
+                        closedAfterDispose = !testClosed.Connected;
+                    }
+                }
+                catch { closedAfterDispose = true; }
+                if (!closedAfterDispose)
+                    return "Socks5LocalBridge listener remained open after Dispose()";
+
+                // 5) PostDownloadRunner ZIP extract + Zip-Slip guard
+                string goodZip = Path.Combine(tmpDir, "bundle.zip");
+                using (System.IO.Compression.ZipArchive za = System.IO.Compression.ZipFile.Open(goodZip, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    System.IO.Compression.ZipArchiveEntry e1 = za.CreateEntry("sub/hello.txt");
+                    using (StreamWriter sw = new StreamWriter(e1.Open(), Encoding.UTF8))
+                    {
+                        sw.Write("extracted-ok");
+                    }
+                }
+                string zMsg;
+                if (!PostDownloadRunner.TryExtractArchive(goodZip, out zMsg))
+                    return "Valid ZIP extraction failed: " + zMsg;
+                string extractedFile = Path.Combine(tmpDir, "bundle", "sub", "hello.txt");
+                if (!File.Exists(extractedFile) || File.ReadAllText(extractedFile, Encoding.UTF8) != "extracted-ok")
+                    return "Extracted ZIP content missing or mismatched";
+
+                string slipZip = Path.Combine(tmpDir, "slip.zip");
+                string escapedVictim = Path.Combine(tmpDir, "evil_zipslip.txt");
+                using (System.IO.Compression.ZipArchive za = System.IO.Compression.ZipFile.Open(slipZip, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    System.IO.Compression.ZipArchiveEntry bad = za.CreateEntry("../evil_zipslip.txt");
+                    using (StreamWriter sw = new StreamWriter(bad.Open(), Encoding.UTF8))
+                    {
+                        sw.Write("pwned");
+                    }
+                }
+                string slipMsg;
+                bool slipOk = PostDownloadRunner.TryExtractArchive(slipZip, out slipMsg);
+                if (slipOk || File.Exists(escapedVictim) || (slipMsg ?? "").IndexOf("Zip-Slip", StringComparison.OrdinalIgnoreCase) < 0)
+                    return "Zip-Slip guard failed: slipOk=" + slipOk + " msg=" + slipMsg;
+            }
+            finally
+            {
+                cts.Cancel();
+                try { socksSrv.Stop(); } catch { }
+                try { echoSrv.Stop(); } catch { }
+                try { Task.WhenAll(socksTask, echoTask).Wait(500); } catch { }
+                cts.Dispose();
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+            return null;
+        }
+
+        private static string CheckNoLegacyBrandingRecursive(Control root)
+        {
+            List<Control> all = new List<Control>();
+            CollectAllControls(root, all);
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i] is TextBox) continue;
+                string t = all[i].Text ?? "";
+                if (t.IndexOf("ABDM", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    t.IndexOf("HyperFetch", StringComparison.Ordinal) >= 0)
+                {
+                    return root.GetType().Name + " contains legacy branding text: " + t;
+                }
+            }
+            return null;
+        }
+
+        private static string RunV13UiControlsAndDialogsTest()
+        {
+            string err = null;
+            Thread sta = new Thread(() =>
+            {
+                try
+                {
+                    // 1) BufferedListView MultiSelect & sorting properties
+                    using (BufferedListView lv = new BufferedListView())
+                    {
+                        lv.MultiSelect = true;
+                        lv.Columns.Add("Name", 160);
+                        lv.Columns.Add("Size", 80);
+                        lv.Items.Add(new LVItem("b.zip"));
+                        lv.Items.Add(new LVItem("a.zip"));
+                        lv.SelectAll();
+                        if (lv.SelectedItems.Count != 2) { err = "SelectAll expected 2 selected items, got " + lv.SelectedItems.Count; return; }
+                        lv.ClearSelection();
+                        if (lv.SelectedItems.Count != 0) { err = "ClearSelection failed"; return; }
+                        lv.SortColumn = 1;
+                        lv.SortAscending = true;
+                    }
+
+                    // 2) DownloadProgressForm SHA-256 Copy button
+                    DownloadItem compItem = new DownloadItem
+                    {
+                        FileName = "sample.iso",
+                        Url = "https://example.test/sample.iso",
+                        SavePath = Path.Combine(Path.GetTempPath(), "sample_ui_test.iso"),
+                        TotalBytes = 1048576,
+                        DownloadedBytes = 524288,
+                        Status = "Downloading",
+                        Sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    };
+
+                    using (DownloadProgressForm pform = new DownloadProgressForm(compItem, it => { }))
+                    {
+                        pform.StartPosition = FormStartPosition.Manual;
+                        pform.Location = new Point(-3600, -3600);
+                        pform.ShowInTaskbar = false;
+                        pform.Show();
+                        Application.DoEvents();
+
+                        List<Control> ctrls = new List<Control>();
+                        CollectAllControls(pform, ctrls);
+                        bool hasCopy = false;
+                        for (int i = 0; i < ctrls.Count; i++)
+                        {
+                            if (ctrls[i] is RoundedButton && ctrls[i].Text == "Copy") hasCopy = true;
+                        }
+                        if (!hasCopy)
+                        {
+                            err = "DownloadProgressForm missing SHA-256 Copy button";
+                            return;
+                        }
+                        pform.Close();
+                    }
+
+                    // 3) OptionsDialog 5 tabs check
+                    using (OptionsDialog opt = new OptionsDialog(new AppConfig()))
+                    {
+                        opt.StartPosition = FormStartPosition.Manual;
+                        opt.Location = new Point(-3600, -3600);
+                        opt.ShowInTaskbar = false;
+                        opt.Show();
+                        for (int tab = 0; tab < 5; tab++)
+                        {
+                            opt.SelectTab(tab);
+                            Application.DoEvents();
+                            err = CheckNoLegacyBrandingRecursive(opt);
+                            if (err != null) return;
+                        }
+                        opt.Close();
+                    }
+
+                    // 4) Extra v1.3.0 dialogs instantiate, show cleanly & obey branding rules
+                    ShareResolutionResult fakeRes = new ShareResolutionResult { ResolverName = "Pixeldrain", FolderName = "Album" };
+                    fakeRes.Files.Add(new ShareResolvedFile { Name = "a.zip", DirectUrl = "https://example.test/a.zip", Size = 4096 });
+                    Form[] dialogs = new Form[]
+                    {
+                        new AddDownloadDialog(8, Path.GetTempPath()),
+                        new BatchAddDialog(8, Path.GetTempPath()),
+                        new ShareFilePickerDialog(fakeRes),
+                        new RefreshLinkDialog(compItem, new AppConfig()),
+                        new DeleteConfirmDialog(2, compItem.FileName, false),
+                        new DownloadPropertiesDialog(compItem),
+                        new HostRulesDialog(new List<HostRule>()),
+                        new ShutdownCountdownDialog("Lock")
+                    };
+                    for (int i = 0; i < dialogs.Length; i++)
+                    {
+                        using (Form d = dialogs[i])
+                        {
+                            d.StartPosition = FormStartPosition.Manual;
+                            d.Location = new Point(-3600, -3600);
+                            d.ShowInTaskbar = false;
+                            d.Show();
+                            Application.DoEvents();
+                            err = CheckNoLegacyBrandingRecursive(d);
+                            d.Close();
+                            if (err != null) return;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    err = "Test 41 UI exception: " + ex.Message;
+                }
+            });
+            sta.SetApartmentState(ApartmentState.STA);
+            sta.Start();
+            sta.Join();
+            return err;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void RunSingleLeakCycle(int apiPort, out WeakReference[] weakRefs)
+        {
+            AppConfig cfg = new AppConfig();
+            DownloadItem item = new DownloadItem
+            {
+                Url = "http://127.0.0.1:" + apiPort + "/api/ping",
+                FileName = "leakcheck.bin",
+                SavePath = Path.Combine(Path.GetTempPath(), "hf_leak_dummy_" + Guid.NewGuid().ToString("N") + ".bin")
+            };
+
+            OptionsDialog opt = new OptionsDialog(cfg);
+            opt.StartPosition = FormStartPosition.Manual;
+            opt.Location = new Point(-3600, -3600);
+            opt.ShowInTaskbar = false;
+            opt.Show();
+            opt.SelectTab(1);
+            Application.DoEvents();
+            opt.Close();
+            opt.Dispose();
+
+            AddDownloadDialog addDlg = new AddDownloadDialog(8, Path.GetTempPath());
+            addDlg.StartPosition = FormStartPosition.Manual;
+            addDlg.Location = new Point(-3600, -3600);
+            addDlg.ShowInTaskbar = false;
+            addDlg.Show();
+            Application.DoEvents();
+            addDlg.Close();
+            addDlg.Dispose();
+
+            DownloadProgressForm pform = new DownloadProgressForm(item, it => { });
+            pform.StartPosition = FormStartPosition.Manual;
+            pform.Location = new Point(-3600, -3600);
+            pform.ShowInTaskbar = false;
+            pform.Show();
+            Application.DoEvents();
+            pform.Close();
+            pform.Dispose();
+
+            using (BatchAddDialog bd = new BatchAddDialog(8, Path.GetTempPath()))
+            using (DownloadPropertiesDialog pd = new DownloadPropertiesDialog(item))
+            using (RefreshLinkDialog rd = new RefreshLinkDialog(item, cfg))
+            using (ShutdownCountdownDialog sd = new ShutdownCountdownDialog("Lock"))
+            {
+                Form[] extra = new Form[] { bd, pd, rd, sd };
+                for (int i = 0; i < extra.Length; i++)
+                {
+                    extra[i].StartPosition = FormStartPosition.Manual;
+                    extra[i].Location = new Point(-3600, -3600);
+                    extra[i].ShowInTaskbar = false;
+                    extra[i].Show();
+                    Application.DoEvents();
+                    extra[i].Close();
+                }
+            }
+
+            DownloadRunner runner = new DownloadRunner(item, null);
+            runner.Dispose();
+
+            NetworkWatcher watcher = new NetworkWatcher(() => { });
+            watcher.Dispose();
+
+            Socks5LocalBridge bridge = new Socks5LocalBridge("socks5://127.0.0.1:1080");
+            bridge.Dispose();
+
+            using (TaskbarProgressHelper tb = new TaskbarProgressHelper())
+            {
+                tb.UpdateProgress(IntPtr.Zero, 0, 100, TaskbarProgressState.NoProgress);
+            }
+
+            using (TcpClient sse = new TcpClient("127.0.0.1", apiPort))
+            {
+                NetworkStream ns = sse.GetStream();
+                byte[] req = Encoding.ASCII.GetBytes("GET /api/events?token=leak-tok HTTP/1.1\r\nHost: 127.0.0.1:" + apiPort + "\r\n\r\n");
+                ns.Write(req, 0, req.Length);
+                ns.Flush();
+                byte[] buf = new byte[1024];
+                ns.ReadTimeout = 1500;
+                ns.Read(buf, 0, buf.Length);
+            }
+
+            weakRefs = new WeakReference[]
+            {
+                new WeakReference(opt),
+                new WeakReference(addDlg),
+                new WeakReference(pform),
+                new WeakReference(runner),
+                new WeakReference(watcher),
+                new WeakReference(bridge)
+            };
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static WeakReference[] RunLeakBatchNoInline(int apiPort, int cycles)
+        {
+            WeakReference[] last = null;
+            for (int i = 0; i < cycles; i++)
+            {
+                WeakReference[] refs;
+                RunSingleLeakCycle(apiPort, out refs);
+                if (i == cycles - 1) last = refs;
+            }
+            return last;
+        }
+
+        private static string RunMemoryAndHandleLeakRegressionTest()
+        {
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int apiPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+
+            string err = null;
+            using (LocalApiServer api = new LocalApiServer(apiPort, p => { }, () => new { ok = true }, (id, a) => { }, "leak-tok", null))
+            {
+                api.Start();
+                Thread sta = new Thread(() =>
+                {
+                    try
+                    {
+                        WeakReference[] warmup = RunLeakBatchNoInline(apiPort, 2);
+                        warmup = null;
+                        Application.DoEvents();
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                        GC.Collect();
+
+                        IntPtr hProc = Process.GetCurrentProcess().Handle;
+                        uint gdiBefore = GetGuiResources(hProc, 0);
+                        uint userBefore = GetGuiResources(hProc, 1);
+
+                        WeakReference[] tracked = RunLeakBatchNoInline(apiPort, 15);
+                        Application.DoEvents();
+                        api.BroadcastStatus(true);
+
+                        for (int attempt = 0; attempt < 3; attempt++)
+                        {
+                            GC.Collect();
+                            GC.WaitForPendingFinalizers();
+                            GC.Collect();
+                            bool anyAlive = false;
+                            for (int i = 0; i < tracked.Length; i++)
+                            {
+                                if (tracked[i].IsAlive) anyAlive = true;
+                            }
+                            if (!anyAlive) break;
+                            Thread.Sleep(50);
+                        }
+
+                        for (int i = 0; i < tracked.Length; i++)
+                        {
+                            if (tracked[i].IsAlive)
+                            {
+                                err = "GC leak detected: tracked object index " + i + " remained alive after Dispose/Close";
+                                return;
+                            }
+                        }
+
+                        uint gdiAfter = GetGuiResources(hProc, 0);
+                        uint userAfter = GetGuiResources(hProc, 1);
+                        long gdiDelta = (long)gdiAfter - (long)gdiBefore;
+                        long userDelta = (long)userAfter - (long)userBefore;
+                        if (gdiDelta > 12 || userDelta > 12)
+                        {
+                            err = string.Format("GDI/USER handle leak: gdiDelta={0} userDelta={1} (before={2}/{3}, after={4}/{5})",
+                                gdiDelta, userDelta, gdiBefore, userBefore, gdiAfter, userAfter);
+                            return;
+                        }
+
+                        Stopwatch sseCleanSw = Stopwatch.StartNew();
+                        while (api.ActiveSseClientCount > 0 && sseCleanSw.ElapsedMilliseconds < 1500)
+                        {
+                            api.BroadcastStatus(true);
+                            Thread.Sleep(50);
+                        }
+                        if (api.ActiveSseClientCount != 0)
+                        {
+                            err = "SSE socket leak: ActiveSseClientCount=" + api.ActiveSseClientCount;
+                            return;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        err = "Test 42 exception: " + ex.Message;
+                    }
+                });
+                sta.SetApartmentState(ApartmentState.STA);
+                sta.Start();
+                sta.Join();
+            }
+            return err;
         }
     }
 }

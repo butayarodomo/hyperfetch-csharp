@@ -87,11 +87,11 @@ namespace HyperFetch
         }
     }
 
-    public class DownloadRunner
+    public class DownloadRunner : IDisposable
     {
         /// <summary>
         /// A non-2xx answer to a request. Kept separate from protocol violations: an HTTP
-        /// error is something to retry or report, while "not a 206 with the requested range"
+        /// error is something to retry or report, while "not a 2xx with the requested range"
         /// means byte ranges are unusable and the run must fall back to one connection.
         /// </summary>
         internal sealed class HttpStatusException : Exception
@@ -108,11 +108,17 @@ namespace HyperFetch
         }
         private readonly DownloadItem _item;
         private readonly object _segLock = new object();
+        private readonly object _disposeLock = new object();
+        private readonly PerItemSpeedLimiter _itemLimiter = new PerItemSpeedLimiter();
         private CancellationTokenSource _cts;
         private volatile bool _isRunning;
         private volatile bool _pauseRequested;
         private volatile bool _rangeNotHonored;
         private volatile Exception _workerFailure;
+        private volatile bool _disposed;
+        private volatile string _workFilePath;
+        private int _hostRuleMaxConnections;
+        private int _hostRuleSpeedKbps;
         private int _activeWorkers;
         private int _peakActiveWorkers;
         private int _effectiveConnections;
@@ -162,15 +168,70 @@ namespace HyperFetch
 
         public bool WaitUntilStopped(int timeoutMs)
         {
-            if (!_isRunning) return true;
+            if (!_isRunning || _disposed) return true;
             try
             {
-                return _stoppedEvent.Wait(timeoutMs);
+                lock (_disposeLock)
+                {
+                    if (_disposed) return true;
+                    return _stoppedEvent.Wait(timeoutMs);
+                }
             }
             catch
             {
                 return !_isRunning;
             }
+        }
+
+        public void Dispose()
+        {
+            lock (_disposeLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _pauseRequested = true;
+                CancellationTokenSource cts = Interlocked.Exchange(ref _cts, null);
+                if (cts != null)
+                {
+                    try { cts.Cancel(); } catch { }
+                    try { cts.Dispose(); } catch { }
+                }
+                try { _stoppedEvent.Dispose(); } catch { }
+            }
+        }
+
+        private string ResolveWorkingFilePath()
+        {
+            if (_item == null || string.IsNullOrEmpty(_item.SavePath)) return null;
+            if (!_item.UsePartFile) return _item.SavePath;
+            if (File.Exists(_item.PartFilePath)) return _item.PartFilePath;
+            if (_item.Segments != null && _item.Segments.Count > 0 && File.Exists(_item.SavePath))
+                return _item.SavePath;
+            return _item.PartFilePath;
+        }
+
+        private string GetWorkingFilePath()
+        {
+            string p = _workFilePath;
+            if (!string.IsNullOrEmpty(p)) return p;
+            return ResolveWorkingFilePath();
+        }
+
+        public void UpdateSpeedLimitKbps(int kbps)
+        {
+            if (_item != null) _item.SpeedLimitKbps = Math.Max(0, kbps);
+            RefreshEffectiveItemLimiter();
+        }
+
+        private void RefreshEffectiveItemLimiter()
+        {
+            int itemCap = _item != null ? Math.Max(0, _item.SpeedLimitKbps) : 0;
+            int hostCap = Math.Max(0, _hostRuleSpeedKbps);
+            int effective = 0;
+            if (itemCap > 0 && hostCap > 0) effective = Math.Min(itemCap, hostCap);
+            else if (itemCap > 0) effective = itemCap;
+            else if (hostCap > 0) effective = hostCap;
+            _itemLimiter.SetLimitKbps(effective);
         }
 
         internal static bool TrySetSparse(FileStream fs, bool sparse)
@@ -210,6 +271,8 @@ namespace HyperFetch
             int configured = _item != null && _item.MaxConnections > 0
                 ? _item.MaxConnections
                 : AppConstants.DefaultConnections;
+            if (_hostRuleMaxConnections > 0 && _hostRuleMaxConnections < configured)
+                configured = _hostRuleMaxConnections;
             return Math.Max(1, Math.Min(32, configured));
         }
 
@@ -250,14 +313,22 @@ namespace HyperFetch
 
         public void Start()
         {
-            if (_isRunning) return;
+            if (_isRunning || _disposed) return;
             _isRunning = true;
-            _stoppedEvent.Reset();
+            lock (_disposeLock)
+            {
+                if (_disposed) { _isRunning = false; return; }
+                _stoppedEvent.Reset();
+            }
             _pauseRequested = false;
             _rangeNotHonored = false;
             _retriedOrResumed = false;
             _workerFailure = null;
             _lastTransientError = null;
+            _hostRuleMaxConnections = 0;
+            _hostRuleSpeedKbps = 0;
+            _workFilePath = ResolveWorkingFilePath();
+            RefreshEffectiveItemLimiter();
             _activeWorkers = 0;
             _peakActiveWorkers = 0;
             _rateLimitHits = 0;
@@ -327,10 +398,20 @@ namespace HyperFetch
             req.ServicePoint.UseNagleAlgorithm = false;
             req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-            // Only the hosts the user pointed the proxy at go through it: Gofile's API host is
-            // dropped by some ISPs while its store hosts are not, and pushing a 4 GB transfer
-            // through a free proxy would undo the acceleration.
-            Gofile.ApplyProxy(req, Gofile.GlobalOptions, url);
+            // Only the hosts the user pointed the proxy at go through it, plus optional
+            // per-host rules (proxy, auth, concurrency, speed cap) or system proxy.
+            HostRule hostRule;
+            NetworkProxyHelper.ApplyProxyAndHostRules(req, url, NetworkProxyHelper.ActiveConfig, out hostRule);
+            if (hostRule != null)
+            {
+                if (hostRule.MaxConnections > 0)
+                    _hostRuleMaxConnections = Math.Max(1, Math.Min(32, hostRule.MaxConnections));
+                if (hostRule.SpeedLimitKbps > 0 && _hostRuleSpeedKbps != hostRule.SpeedLimitKbps)
+                {
+                    _hostRuleSpeedKbps = hostRule.SpeedLimitKbps;
+                    RefreshEffectiveItemLimiter();
+                }
+            }
 
             if (_item.Headers != null)
             {
@@ -504,10 +585,11 @@ namespace HyperFetch
                     {
                         string oldDir = Path.GetDirectoryName(_item.SavePath);
                         _item.FileName = FormatUtils.SanitizeFileName(detectedName);
-                        _item.Category = FormatUtils.GetCategory(_item.FileName);
+                        _item.Category = FormatUtils.GetCategory(_item.FileName, NetworkProxyHelper.ActiveConfig);
                         if (!string.IsNullOrEmpty(oldDir))
                         {
                             _item.SavePath = EnsureUniquePath(Path.Combine(oldDir, _item.FileName), _item.SavePath);
+                            _workFilePath = ResolveWorkingFilePath();
                         }
                     }
 
@@ -742,8 +824,9 @@ namespace HyperFetch
                     dir = Path.Combine(FallbackDirectoryForItem(), FormatUtils.GetCategory(resolvedName));
                 }
                 _item.FileName = resolvedName;
-                _item.Category = FormatUtils.GetCategory(resolvedName);
+                _item.Category = FormatUtils.GetCategory(resolvedName, NetworkProxyHelper.ActiveConfig);
                 _item.SavePath = EnsureUniquePath(Path.Combine(dir, resolvedName), _item.SavePath);
+                _workFilePath = ResolveWorkingFilePath();
             }
 
             StorageManager.SaveItemMeta(_item);
@@ -969,7 +1052,8 @@ namespace HyperFetch
             }
 
             long fileLength = -1;
-            try { if (File.Exists(_item.SavePath)) fileLength = new FileInfo(_item.SavePath).Length; } catch { fileLength = -1; }
+            string workPath = GetWorkingFilePath();
+            try { if (!string.IsNullOrEmpty(workPath) && File.Exists(workPath)) fileLength = new FileInfo(workPath).Length; } catch { fileLength = -1; }
             if (fileLength >= 0)
             {
                 if (total > 0 && fileLength > total) return false;   // taller than the target
@@ -991,8 +1075,9 @@ namespace HyperFetch
         /// </summary>
         private bool VerifyResumeOverlap(CancellationToken token)
         {
+            string workPath = GetWorkingFilePath();
             if (!_item.SupportsRange || _item.TotalBytes <= 0) return true;
-            if (string.IsNullOrEmpty(_item.SavePath) || !File.Exists(_item.SavePath)) return true;
+            if (string.IsNullOrEmpty(workPath) || !File.Exists(workPath)) return true;
 
             List<SegmentState> snapshot;
             lock (_segLock)
@@ -1012,7 +1097,7 @@ namespace HyperFetch
                 long from = seg.CurrentByte - window;
                 long to = seg.CurrentByte - 1;
 
-                byte[] onDisk = ReadBytesFromDisk(_item.SavePath, from, (int)window);
+                byte[] onDisk = ReadBytesFromDisk(workPath, from, (int)window);
                 if (onDisk == null) return false;
 
                 bool differentSize;
@@ -1271,11 +1356,11 @@ namespace HyperFetch
         /// supplied one, the file must match it or the download is reported as failed - a
         /// byte-exact-looking file full of HTML, or with a duplicated head, is not a success.
         /// </summary>
-        private bool VerifyCompletedFile(out string problem, out bool deferSha256)
+        private bool VerifyCompletedFile(string actualPath, out string problem, out bool deferSha256)
         {
             problem = null;
             deferSha256 = false;
-            if (string.IsNullOrEmpty(_item.SavePath) || !File.Exists(_item.SavePath)) return true;
+            if (string.IsNullOrEmpty(actualPath) || !File.Exists(actualPath)) return true;
 
             string source = string.IsNullOrEmpty(_item.ExpectedHashSource) ? "server" : _item.ExpectedHashSource;
             HashExpectation announced = HashExpectation.Parse(_item.ExpectedHash, source);
@@ -1283,7 +1368,7 @@ namespace HyperFetch
             if (announced == null)
             {
                 long len = 0;
-                try { len = new FileInfo(_item.SavePath).Length; } catch { }
+                try { len = new FileInfo(actualPath).Length; } catch { }
                 if (len > 64L * 1024 * 1024)
                 {
                     deferSha256 = true;
@@ -1293,7 +1378,7 @@ namespace HyperFetch
 
             string sha;
             string hashProblem;
-            bool ok = FileHasher.ComputeSha256AndVerify(_item.SavePath, announced, out sha, out hashProblem);
+            bool ok = FileHasher.ComputeSha256AndVerify(actualPath, announced, out sha, out hashProblem);
             if (sha != null) _item.Sha256 = sha;
             if (!ok) problem = hashProblem;
             return ok;
@@ -1489,11 +1574,12 @@ namespace HyperFetch
             }
 
             Exception truncateFailure = null;
+            string workPath = GetWorkingFilePath();
             for (int attempt = 0; attempt < 5; attempt++)
             {
                 try
                 {
-                    using (FileStream fs = new FileStream(_item.SavePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                    using (FileStream fs = new FileStream(workPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
                     {
                         fs.SetLength(0);
                     }
@@ -1586,10 +1672,93 @@ namespace HyperFetch
                 new KeyValuePair<string, DownloadRunner>(key, this));
         }
 
+        private static bool PromotePartFileToFinal(string workPath, string finalPath)
+        {
+            if (string.IsNullOrEmpty(workPath) || string.IsNullOrEmpty(finalPath)) return true;
+            if (string.Equals(workPath, finalPath, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!File.Exists(workPath)) return File.Exists(finalPath);
+
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(finalPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    if (File.Exists(finalPath)) File.Delete(finalPath);
+                    File.Move(workPath, finalPath);
+                    return true;
+                }
+                catch
+                {
+                    Thread.Sleep(40 * (attempt + 1));
+                }
+            }
+            return false;
+        }
+
+        private bool TryRefreshExpiredGofileLink()
+        {
+            if (_item == null || _item.DownloadedBytes <= 0) return false;
+            if (string.IsNullOrWhiteSpace(_item.SourceUrl) || !Gofile.IsShareUrl(_item.SourceUrl)) return false;
+
+            try
+            {
+                GofileOptions opts = Gofile.GlobalOptions ?? new GofileOptions();
+                GofileResolution res = Gofile.Resolve(_item.SourceUrl, opts);
+                if (res == null || res.Files == null || res.Files.Count == 0) return false;
+
+                GofileShareFile match = null;
+                foreach (GofileShareFile f in res.Files)
+                {
+                    if (string.Equals(FormatUtils.SanitizeFileName(f.DisplayName), _item.FileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        match = f;
+                        break;
+                    }
+                }
+                if (match == null && _item.TotalBytes > 0)
+                {
+                    foreach (GofileShareFile f in res.Files)
+                    {
+                        if (f.Size == _item.TotalBytes)
+                        {
+                            match = f;
+                            break;
+                        }
+                    }
+                }
+                if (match == null) match = res.Files[0];
+                if (string.IsNullOrEmpty(match.Link)) return false;
+
+                _item.Url = match.Link;
+                if (_item.Headers == null) _item.Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                _item.Headers["Cookie"] = Gofile.AccountCookie(res.AccountToken);
+                _item.RestartReason = "Gofile link expired during transfer and was automatically refreshed.";
+                StorageManager.SaveItemMeta(_item);
+                NotifyUpdate();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsExpiredLinkException(Exception ex)
+        {
+            if (ex == null) return false;
+            int code = HttpStatusCodeFromException(ex);
+            if (code == 401 || code == 403 || code == 410) return true;
+            if (ex is NotSupportedException && (ex.Message ?? "").IndexOf("download page", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            return false;
+        }
+
         private void ExecuteDownloadAsync(CancellationToken token)
         {
             Stopwatch activeSw = Stopwatch.StartNew();
             string lockedPath = null;
+            bool gofileRefreshedOnce = false;
             try
             {
                 lockedPath = AcquirePathLock(_item.SavePath);
@@ -1602,6 +1771,45 @@ namespace HyperFetch
                 // the account cookie the store host demands before anything probes the server.
                 ResolveShareUrlIfNeeded();
 
+                _workFilePath = ResolveWorkingFilePath();
+                string workPath = GetWorkingFilePath();
+
+                if (_item.IsHlsStream || HlsPlaylistParser.IsHlsUrl(_item.Url))
+                {
+                    if (HlsDownloader.Download(_item, workPath, _itemLimiter, token, delegate { NotifyUpdate(); }))
+                    {
+                        if (_pauseRequested || token.IsCancellationRequested)
+                        {
+                            _item.Status = "Paused";
+                            StorageManager.SaveItemMeta(_item);
+                            return;
+                        }
+                        _item.Status = "Verifying";
+                        NotifyUpdate();
+                        Durability.FlushToDisk(workPath);
+                        string hlsHashProblem;
+                        bool hlsDeferSha;
+                        if (VerifyCompletedFile(workPath, out hlsHashProblem, out hlsDeferSha))
+                        {
+                            if (PromotePartFileToFinal(workPath, _item.SavePath))
+                            {
+                                _item.Status = "Completed";
+                                _item.CompletedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                                StorageManager.DeleteItemMeta(_item);
+                                return;
+                            }
+                            _item.Status = "Error";
+                            _item.ErrorMessage = "Could not move completed stream file into place.";
+                            StorageManager.SaveItemMeta(_item);
+                            return;
+                        }
+                        _item.Status = "Error";
+                        _item.ErrorMessage = hlsHashProblem ?? "Stream verification failed.";
+                        StorageManager.SaveItemMeta(_item);
+                        return;
+                    }
+                }
+
                 if (_effectiveConnections <= 0)
                     _runStartedUtc = DateTime.UtcNow;
                 _effectiveConnections = NormalizedMaxConnections();
@@ -1613,11 +1821,25 @@ namespace HyperFetch
                     _segFlushedByte.Clear();
                 }
 
+            retryAfterGofileRefresh:
                 if (_item.TotalBytes <= 0 || _item.Segments == null || _item.Segments.Count == 0)
                 {
-                    ProbeServer();
+                    try
+                    {
+                        ProbeServer();
+                    }
+                    catch (Exception pex)
+                    {
+                        if (!gofileRefreshedOnce && IsExpiredLinkException(pex) && TryRefreshExpiredGofileLink())
+                        {
+                            gofileRefreshedOnce = true;
+                            goto retryAfterGofileRefresh;
+                        }
+                        throw;
+                    }
                 }
 
+                workPath = GetWorkingFilePath();
                 string updatedLockKey = NormalizePathLockKey(_item.SavePath);
                 if (!string.IsNullOrEmpty(updatedLockKey) && !string.Equals(updatedLockKey, lockedPath, StringComparison.OrdinalIgnoreCase))
                 {
@@ -1665,9 +1887,9 @@ namespace HyperFetch
                         }
                         try
                         {
-                            if (File.Exists(_item.SavePath))
+                            if (File.Exists(workPath))
                             {
-                                using (FileStream fs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                                using (FileStream fs = new FileStream(workPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
                                 {
                                     fs.SetLength(0);
                                 }
@@ -1689,7 +1911,7 @@ namespace HyperFetch
                         throw new IOException(spaceProblem);
                 }
 
-                string dir = Path.GetDirectoryName(_item.SavePath);
+                string dir = Path.GetDirectoryName(workPath);
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
 
@@ -1702,14 +1924,14 @@ namespace HyperFetch
                     {
                         if (_item.SupportsRange && _item.TotalBytes > 0)
                         {
-                            using (FileStream fs = new FileStream(_item.SavePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
+                            using (FileStream fs = new FileStream(workPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
                             {
                                 if (_item.TotalBytes >= 32L * 1024 * 1024)
                                     TrySetSparse(fs, true);
                                 fs.SetLength(_item.TotalBytes);
                             }
 
-                            int maxConn = Math.Max(1, Math.Min(32, _item.MaxConnections));
+                            int maxConn = NormalizedMaxConnections();
                             int initCount = (int)Math.Min((long)maxConn, Math.Max(1L, _item.TotalBytes / MinSplitBytes));
                             long chunk = _item.TotalBytes / initCount;
                             for (int i = 0; i < initCount; i++)
@@ -1809,6 +2031,15 @@ namespace HyperFetch
                     try { monitorTask.Wait(1000); } catch { }
                 }
 
+                if (!_pauseRequested && !token.IsCancellationRequested && _workerFailure != null &&
+                    !gofileRefreshedOnce && IsExpiredLinkException(_workerFailure) && TryRefreshExpiredGofileLink())
+                {
+                    gofileRefreshedOnce = true;
+                    _workerFailure = null;
+                    _item.ErrorMessage = null;
+                    goto retryAfterGofileRefresh;
+                }
+
                 _item.DownloadedBytes = CalculateTotalDownloaded();
                 _item.SpeedBps = 0;
 
@@ -1829,7 +2060,7 @@ namespace HyperFetch
                 else
                 {
                     long fileLength = -1;
-                    try { fileLength = new FileInfo(_item.SavePath).Length; } catch { }
+                    try { fileLength = new FileInfo(workPath).Length; } catch { }
                     bool allSegmentsComplete = AreAllSegmentsComplete();
                     bool sizeKnown = _item.TotalBytes > 0;
                     bool sizeMatches = !sizeKnown || fileLength == _item.TotalBytes;
@@ -1843,7 +2074,7 @@ namespace HyperFetch
                         NotifyUpdate();
                     }
 
-                    Durability.FlushToDisk(_item.SavePath);
+                    Durability.FlushToDisk(workPath);
 
                     string spotProblem = null;
                     bool spotOk = !allSegmentsComplete || !sizeMatches ||
@@ -1851,32 +2082,38 @@ namespace HyperFetch
 
                     if (spotOk && allSegmentsComplete && sizeMatches)
                     {
-                        try { fileLength = new FileInfo(_item.SavePath).Length; } catch { }
+                        try { fileLength = new FileInfo(workPath).Length; } catch { }
                         sizeMatches = !sizeKnown || fileLength == _item.TotalBytes;
                     }
 
-                    if (_item.SupportsRange && _item.TotalBytes >= 32L * 1024 * 1024 && File.Exists(_item.SavePath))
+                    if (_item.SupportsRange && _item.TotalBytes >= 32L * 1024 * 1024 && File.Exists(workPath))
                     {
                         try
                         {
-                            using (FileStream sfs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
+                            using (FileStream sfs = new FileStream(workPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite))
                             {
                                 TrySetSparse(sfs, false);
                             }
                         }
                         catch { }
-                        Durability.FlushToDisk(_item.SavePath);
+                        Durability.FlushToDisk(workPath);
                     }
 
                     string structureProblem = null;
                     bool structureOk = spotOk && sizeMatches && allSegmentsComplete &&
-                        FileIntegrity.ValidateCompletedBinary(_item.SavePath, out structureProblem);
+                        FileIntegrity.ValidateCompletedBinary(workPath, _item.SavePath, out structureProblem);
 
                     string hashProblem = null;
                     bool deferSha256 = false;
-                    bool hashOk = structureOk && VerifyCompletedFile(out hashProblem, out deferSha256);
+                    bool hashOk = structureOk && VerifyCompletedFile(workPath, out hashProblem, out deferSha256);
 
+                    bool promoted = true;
                     if (allSegmentsComplete && sizeMatches && spotOk && structureOk && hashOk)
+                    {
+                        promoted = PromotePartFileToFinal(workPath, _item.SavePath);
+                    }
+
+                    if (allSegmentsComplete && sizeMatches && spotOk && structureOk && hashOk && promoted)
                     {
                         _item.Status = "Completed";
                         if (_item.TotalBytes > 0)
@@ -1907,7 +2144,11 @@ namespace HyperFetch
                     else
                     {
                         _item.Status = "Error";
-                        if (!hashOk && !string.IsNullOrEmpty(hashProblem))
+                        if (!promoted)
+                        {
+                            _item.ErrorMessage = "Downloaded and verified, but could not rename temporary file to " + Path.GetFileName(_item.SavePath) + ".";
+                        }
+                        else if (!hashOk && !string.IsNullOrEmpty(hashProblem))
                         {
                             _item.ErrorMessage = hashProblem;
                         }
@@ -1963,9 +2204,21 @@ namespace HyperFetch
             {
                 // Accumulated transfer time across pause/resume, used for average speed.
                 _item.ActiveSeconds += activeSw.Elapsed.TotalSeconds;
+                lock (_segLock)
+                {
+                    _segStatusTicks.Clear();
+                    _segReservedEnd.Clear();
+                    _segFlushedByte.Clear();
+                }
                 ReleasePathLock(lockedPath);
                 _isRunning = false;
-                _stoppedEvent.Set();
+                lock (_disposeLock)
+                {
+                    if (!_disposed)
+                    {
+                        try { _stoppedEvent.Set(); } catch { }
+                    }
+                }
                 CancellationTokenSource ctsToDispose = Interlocked.Exchange(ref _cts, null);
                 if (ctsToDispose != null)
                 {
@@ -2035,7 +2288,7 @@ namespace HyperFetch
                 long to = w[1];
                 int len = (int)(to - from + 1);
 
-                byte[] onDisk = ReadBytesFromDisk(_item.SavePath, from, len);
+                byte[] onDisk = ReadBytesFromDisk(GetWorkingFilePath(), from, len);
                 bool diffSize = false;
                 byte[] remote = FetchBytes(from, to, token, out diffSize);
                 if (diffSize)
@@ -2109,7 +2362,7 @@ namespace HyperFetch
                 return false;
             }
 
-            Durability.FlushToDisk(_item.SavePath);
+            Durability.FlushToDisk(GetWorkingFilePath());
 
             mismatched = FindMismatchedSegments(windows, token, out remoteChanged, out badOffset);
             if (remoteChanged)
@@ -2187,7 +2440,13 @@ namespace HyperFetch
                 AdaptiveConnections = _item.AdaptiveConnections,
                 ServerIp = _item.ServerIp,
                 ServerLocation = _item.ServerLocation,
-                LatencyMs = _item.LatencyMs
+                LatencyMs = _item.LatencyMs,
+                UsePartFile = _item.UsePartFile,
+                SpeedLimitKbps = _item.SpeedLimitKbps,
+                Priority = _item.Priority,
+                ResolverName = _item.ResolverName,
+                IsHlsStream = _item.IsHlsStream,
+                PostActionStatus = _item.PostActionStatus
             };
             StorageManager.SaveItemMeta(snap);
         }
@@ -2233,12 +2492,13 @@ namespace HyperFetch
             int attempts = 0;
             byte[] buffer = RentBuffer();
 
+            string workPath = GetWorkingFilePath();
             try
             {
                 while (!token.IsCancellationRequested && attempts < maxAttempts)
                 {
                     long already = 0;
-                    try { if (File.Exists(_item.SavePath)) already = new FileInfo(_item.SavePath).Length; } catch { already = 0; }
+                    try { if (File.Exists(workPath)) already = new FileInfo(workPath).Length; } catch { already = 0; }
 
                     if (_item.TotalBytes > 0 && seg.CurrentByte >= _item.TotalBytes && already >= _item.TotalBytes)
                     {
@@ -2324,7 +2584,7 @@ namespace HyperFetch
                                 }
 
                                 using (FileStream fs = new FileStream(
-                                    _item.SavePath,
+                                    workPath,
                                     resumed ? FileMode.OpenOrCreate : FileMode.Create,
                                     FileAccess.Write,
                                     FileShare.ReadWrite,
@@ -2348,6 +2608,7 @@ namespace HyperFetch
                                         {
                                             useFirst = false;
                                             GlobalSpeedLimiter.Throttle(read, token);
+                                            _itemLimiter.Throttle(read, token);
                                             fs.Write(buffer, 0, read);
                                             seg.CurrentByte += read;
                                             _item.DownloadedBytes = seg.CurrentByte;
@@ -2405,7 +2666,7 @@ namespace HyperFetch
                     }
 
                     long written = 0;
-                    try { if (File.Exists(_item.SavePath)) written = new FileInfo(_item.SavePath).Length; } catch { written = 0; }
+                    try { if (File.Exists(workPath)) written = new FileInfo(workPath).Length; } catch { written = 0; }
 
                     if (_item.TotalBytes > 0 && written >= _item.TotalBytes)
                     {
@@ -2815,7 +3076,7 @@ namespace HyperFetch
                         long bytesReadFromResp = 0;
                         bool done = false;
 
-                        using (FileStream fs = new FileStream(_item.SavePath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
+                        using (FileStream fs = new FileStream(GetWorkingFilePath(), FileMode.Open, FileAccess.Write, FileShare.ReadWrite, FileStreamBufferBytes))
                         {
                             fs.Seek(startPos, SeekOrigin.Begin);
                             lock (_segLock)
@@ -2858,6 +3119,7 @@ namespace HyperFetch
                                         try
                                         {
                                             GlobalSpeedLimiter.Throttle(toWrite, workerToken);
+                                            _itemLimiter.Throttle(toWrite, workerToken);
                                             if (workerToken.IsCancellationRequested) break;
 
                                             if (fs.Position != writeOffset)
@@ -3478,6 +3740,7 @@ namespace HyperFetch
                                 if (!string.IsNullOrEmpty(place))
                                 {
                                     string label = place + " (" + ipStr + ")";
+                                    if (GeoCache.Count >= 512) GeoCache.Clear();
                                     GeoCache[ipStr] = label;
                                     if (item != null)
                                     {

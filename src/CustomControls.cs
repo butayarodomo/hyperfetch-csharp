@@ -952,6 +952,7 @@ namespace HyperFetch
         private readonly Stopwatch _clickClock = Stopwatch.StartNew();
         private readonly ToolTip _tip = new ToolTip();
         private System.Windows.Forms.Timer _verifyingAnimTimer;
+        private int _selectionAnchor = -1;
         private string _tipText = "";
         private int _tipMeasRow = -1;
         private int _tipMeasCol = -1;
@@ -963,6 +964,11 @@ namespace HyperFetch
         public LVItemCollection Items { get; private set; }
         public int ProgressColumnIndex { get; set; }
         public string EmptyStateText { get; set; }
+        public bool MultiSelect { get; set; }
+        public int SortColumn { get; set; }
+        public bool SortAscending { get; set; }
+
+        public event EventHandler<int> ColumnHeaderClicked;
 
         public int ScrollOffset
         {
@@ -1005,6 +1011,8 @@ namespace HyperFetch
             this.DoubleBuffered = true;
             this.TabStop = true;
             this.ProgressColumnIndex = -1;
+            this.SortColumn = -1;
+            this.SortAscending = true;
             this.Columns = new LVColumnCollection(this);
             this.Items = new LVItemCollection(this);
             this.BackColor = DarkTheme.BgCanvas;
@@ -1121,7 +1129,7 @@ namespace HyperFetch
 
         internal void OnItemSelectionChanged(LVItem changed, bool isSelected)
         {
-            if (isSelected)
+            if (isSelected && !MultiSelect)
             {
                 for (int i = 0; i < Items.Count; i++)
                 {
@@ -1222,9 +1230,73 @@ namespace HyperFetch
                     changed = true;
                 }
             }
+            _selectionAnchor = rowIdx;
             if (!changed) return;
             this.Invalidate();
             if (raiseEvent && SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        public void SelectAll()
+        {
+            if (!MultiSelect || Items.Count == 0) return;
+            bool changed = false;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (!Items[i].Selected)
+                {
+                    Items[i].Selected = true;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            this.Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        public void ClearSelection()
+        {
+            bool changed = false;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (Items[i].Selected)
+                {
+                    Items[i].Selected = false;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            this.Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        private void ToggleRowSelection(int rowIdx)
+        {
+            if (rowIdx < 0 || rowIdx >= Items.Count) return;
+            Items[rowIdx].Selected = !Items[rowIdx].Selected;
+            _selectionAnchor = rowIdx;
+            this.Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+        }
+
+        private void SelectRangeTo(int rowIdx)
+        {
+            if (rowIdx < 0 || rowIdx >= Items.Count) return;
+            int anchor = _selectionAnchor >= 0 && _selectionAnchor < Items.Count ? _selectionAnchor : 0;
+            int lo = Math.Min(anchor, rowIdx);
+            int hi = Math.Max(anchor, rowIdx);
+            bool changed = false;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                bool want = (i >= lo && i <= hi);
+                if (Items[i].Selected != want)
+                {
+                    Items[i].Selected = want;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            this.Invalidate();
+            if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
         }
 
         private int GetMaxScrollOffset()
@@ -1343,8 +1415,44 @@ namespace HyperFetch
                 return;
             }
 
+            if (e.Button == MouseButtons.Left && e.Y < HeaderHeight)
+            {
+                if (ProgressColumnIndex >= 0 && MultiSelect && e.X >= 10 && e.X <= 32)
+                {
+                    if (SelectedItems.Count == Items.Count && Items.Count > 0) ClearSelection();
+                    else SelectAll();
+                    return;
+                }
+                int hCol = HitTestColumn(e.X);
+                if (hCol >= 0 && ColumnHeaderClicked != null)
+                {
+                    ColumnHeaderClicked(this, hCol);
+                }
+                return;
+            }
+
             int row = HitTestRow(e.Location);
             if (row < 0) return;
+
+            if (MultiSelect && e.Button == MouseButtons.Right && Items[row].Selected)
+            {
+                return;
+            }
+
+            if (MultiSelect && e.Button == MouseButtons.Left)
+            {
+                Keys mods = Control.ModifierKeys;
+                if ((mods & Keys.Shift) == Keys.Shift)
+                {
+                    SelectRangeTo(row);
+                    return;
+                }
+                if ((mods & Keys.Control) == Keys.Control || (ProgressColumnIndex >= 0 && e.X >= 10 && e.X <= 32))
+                {
+                    ToggleRowSelection(row);
+                    return;
+                }
+            }
 
             SelectRowByIndex(row, true);
             if (e.Button != MouseButtons.Left) return;
@@ -1409,6 +1517,13 @@ namespace HyperFetch
         {
             base.OnKeyDown(e);
             if (Items.Count == 0) return;
+
+            if (MultiSelect && e.Control && e.KeyCode == Keys.A)
+            {
+                SelectAll();
+                e.Handled = true;
+                return;
+            }
 
             int cur = -1;
             for (int i = 0; i < Items.Count; i++)
@@ -1624,16 +1739,23 @@ namespace HyperFetch
                     {
                         float ax = colX + leftPad;
                         float ay = (HeaderHeight - 3f) * 0.5f;
-                        g.DrawLine(sortPen, ax, ay - 2f, ax + 2.5f, ay - 4.5f);
-                        g.DrawLine(sortPen, ax + 2.5f, ay - 4.5f, ax + 5f, ay - 2f);
-                        g.DrawLine(sortPen, ax, ay + 2f, ax + 2.5f, ay + 4.5f);
-                        g.DrawLine(sortPen, ax + 2.5f, ay + 4.5f, ax + 5f, ay + 2f);
+                        bool activeSort = (SortColumn == c);
+                        Color upCol = activeSort && SortAscending ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                        Color dnCol = activeSort && !SortAscending ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                        using (Pen upPen = new Pen(upCol, activeSort && SortAscending ? 1.6f : 1.2f))
+                        using (Pen dnPen = new Pen(dnCol, activeSort && !SortAscending ? 1.6f : 1.2f))
+                        {
+                            g.DrawLine(upPen, ax, ay - 2f, ax + 2.5f, ay - 4.5f);
+                            g.DrawLine(upPen, ax + 2.5f, ay - 4.5f, ax + 5f, ay - 2f);
+                            g.DrawLine(dnPen, ax, ay + 2f, ax + 2.5f, ay + 4.5f);
+                            g.DrawLine(dnPen, ax + 2.5f, ay + 4.5f, ax + 5f, ay + 2f);
+                        }
                         leftPad += 9;
                     }
 
                     Rectangle textRect = new Rectangle(colX + leftPad, 0, Math.Max(0, cw - leftPad - 4), HeaderHeight - 3);
                     TextRenderer.DrawText(g, Columns[c].Text, DarkTheme.PaintFontHeader, textRect,
-                        DarkTheme.TextMuted,
+                        (isMainTable && SortColumn == c) ? DarkTheme.AccentOnSurface : DarkTheme.TextMuted,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
                     colX += cw;
                 }

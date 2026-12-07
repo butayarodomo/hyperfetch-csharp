@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -36,16 +37,40 @@ namespace HyperFetch
         public string sourceUrl { get; set; }
     }
 
+    public class BatchCapturePayload
+    {
+        public string[] urls { get; set; }
+        public string referer { get; set; }
+        public string cookies { get; set; }
+        public string userAgent { get; set; }
+        public Dictionary<string, string> headers { get; set; }
+    }
+
     public class ActionPayload
     {
         public string id { get; set; }
         public string action { get; set; }
+        public string url { get; set; }
     }
 
     public class LocalApiServer : IDisposable
     {
         private const int MaxHeaderBytes = 64 * 1024;
         private const int MaxBodyBytes = 4 * 1024 * 1024;
+        private const int MaxSseClients = 16;
+
+        private sealed class SseClient
+        {
+            public readonly TcpClient Tcp;
+            public readonly NetworkStream Stream;
+            public readonly object WriteLock = new object();
+
+            public SseClient(TcpClient tcp, NetworkStream stream)
+            {
+                Tcp = tcp;
+                Stream = stream;
+            }
+        }
 
         private static readonly byte[] OptionsBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
         private static readonly byte[] PingBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"app\":\"Hyperfetch\",\"ping\":true}");
@@ -54,27 +79,46 @@ namespace HyperFetch
         private static readonly byte[] ExcludedHostBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Excluded host (in-browser service worker/SPA)\"}");
         private static readonly byte[] InvalidJsonBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Invalid JSON\"}");
         private static readonly byte[] NotFoundBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Not found\"}");
+        private static readonly byte[] ForbiddenOriginBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Origin not allowed\"}");
+        private static readonly byte[] UnauthorizedBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Unauthorized\"}");
+        private static readonly byte[] BusyBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Too many event streams\"}");
         private static readonly byte[] BadActionBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false}");
         private static readonly byte[] PayloadTooLargeBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Payload too large\"}");
-        private static readonly byte[] DashboardHtmlBytes = Encoding.UTF8.GetBytes(GetDarkWebDashboardHtml());
 
         private readonly int _port;
         private readonly Action<CapturePayload> _onCapture;
         private readonly Func<object> _getStatusPayload;
         private readonly Action<string, string> _onAction;
+        private readonly string _authToken;
+        private readonly Action<BatchCapturePayload> _onBatchCapture;
+        private readonly byte[] _dashboardHtmlBytes;
+        private readonly object _sseLock = new object();
+        private readonly List<SseClient> _sseClients = new List<SseClient>();
+        private long _lastSseBroadcastMs;
+        private readonly System.Diagnostics.Stopwatch _sseClock = System.Diagnostics.Stopwatch.StartNew();
         private TcpListener _listener;
         private volatile bool _running;
+
+        public int ActiveSseClientCount
+        {
+            get { lock (_sseLock) { return _sseClients.Count; } }
+        }
 
         public LocalApiServer(
             int port,
             Action<CapturePayload> onCapture,
             Func<object> getStatusPayload,
-            Action<string, string> onAction = null)
+            Action<string, string> onAction = null,
+            string authToken = null,
+            Action<BatchCapturePayload> onBatchCapture = null)
         {
             _port = port;
             _onCapture = onCapture;
             _getStatusPayload = getStatusPayload;
             _onAction = onAction;
+            _authToken = string.IsNullOrWhiteSpace(authToken) ? null : authToken.Trim();
+            _onBatchCapture = onBatchCapture;
+            _dashboardHtmlBytes = Encoding.UTF8.GetBytes(GetDarkWebDashboardHtml(_authToken ?? ""));
         }
 
         public void Start()
@@ -92,6 +136,69 @@ namespace HyperFetch
             TcpListener listener = _listener;
             _listener = null;
             try { if (listener != null) listener.Stop(); } catch { }
+
+            List<SseClient> clientsToClose;
+            lock (_sseLock)
+            {
+                clientsToClose = new List<SseClient>(_sseClients);
+                _sseClients.Clear();
+            }
+            for (int i = 0; i < clientsToClose.Count; i++)
+            {
+                try { clientsToClose[i].Stream.Close(); } catch { }
+                try { clientsToClose[i].Tcp.Close(); } catch { }
+            }
+        }
+
+        public void BroadcastStatus(bool force = false)
+        {
+            if (!_running) return;
+            long now = _sseClock.ElapsedMilliseconds;
+            if (!force && (now - Interlocked.Read(ref _lastSseBroadcastMs)) < 350) return;
+
+            List<SseClient> snap;
+            lock (_sseLock)
+            {
+                if (_sseClients.Count == 0) return;
+                snap = new List<SseClient>(_sseClients);
+            }
+
+            Interlocked.Exchange(ref _lastSseBroadcastMs, now);
+            JavaScriptSerializer ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = int.MaxValue;
+            object statusObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "Hyperfetch" };
+            byte[] frame = Encoding.UTF8.GetBytes("data: " + ser.Serialize(statusObj) + "\n\n");
+
+            List<SseClient> dead = null;
+            for (int i = 0; i < snap.Count; i++)
+            {
+                SseClient c = snap[i];
+                try
+                {
+                    lock (c.WriteLock)
+                    {
+                        c.Stream.Write(frame, 0, frame.Length);
+                        c.Stream.Flush();
+                    }
+                }
+                catch
+                {
+                    if (dead == null) dead = new List<SseClient>();
+                    dead.Add(c);
+                }
+            }
+            if (dead != null)
+            {
+                lock (_sseLock)
+                {
+                    for (int i = 0; i < dead.Count; i++) _sseClients.Remove(dead[i]);
+                }
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    try { dead[i].Stream.Close(); } catch { }
+                    try { dead[i].Tcp.Close(); } catch { }
+                }
+            }
         }
 
         private async Task AcceptLoop()
@@ -117,6 +224,77 @@ namespace HyperFetch
                     if (!_running) break;
                 }
             }
+        }
+
+        private bool IsOriginAllowed(string origin)
+        {
+            if (string.IsNullOrWhiteSpace(origin)) return true;
+            string o = origin.Trim();
+            if (o.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) ||
+                o.StartsWith("moz-extension://", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (string.Equals(o, "http://127.0.0.1:" + _port, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(o, "http://localhost:" + _port, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (_port == 80 &&
+                (string.Equals(o, "http://127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(o, "http://localhost", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IsPinnedExtensionOrigin(string origin)
+        {
+            if (string.IsNullOrWhiteSpace(origin)) return false;
+            string o = origin.Trim().TrimEnd('/');
+            return string.Equals(o, "chrome-extension://" + ExtensionRegistrar.FixedExtensionId, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(o, "moz-extension://" + ExtensionRegistrar.FirefoxExtensionUuidFallback, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool FixedTimeEquals(string a, string b)
+        {
+            if (a == null || b == null) return false;
+            byte[] ba = Encoding.UTF8.GetBytes(a);
+            byte[] bb = Encoding.UTF8.GetBytes(b);
+            if (ba.Length != bb.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < ba.Length; i++) diff |= (ba[i] ^ bb[i]);
+            return diff == 0;
+        }
+
+        private static string ExtractQueryParam(string rawPath, string key)
+        {
+            if (string.IsNullOrEmpty(rawPath)) return null;
+            int q = rawPath.IndexOf('?');
+            if (q < 0 || q + 1 >= rawPath.Length) return null;
+            string[] parts = rawPath.Substring(q + 1).Split('&');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int eq = parts[i].IndexOf('=');
+                if (eq <= 0) continue;
+                string k = parts[i].Substring(0, eq);
+                if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Uri.UnescapeDataString(parts[i].Substring(eq + 1));
+                }
+            }
+            return null;
+        }
+
+        private bool IsRequestAuthorized(string origin, string headerToken, string rawPath)
+        {
+            if (string.IsNullOrEmpty(_authToken)) return true;
+            if (!string.IsNullOrEmpty(headerToken) && FixedTimeEquals(headerToken.Trim(), _authToken)) return true;
+            string qToken = ExtractQueryParam(rawPath, "token");
+            if (!string.IsNullOrEmpty(qToken) && FixedTimeEquals(qToken.Trim(), _authToken)) return true;
+            if (IsPinnedExtensionOrigin(origin)) return true;
+            return false;
         }
 
         private void HandleClient(TcpClient client)
@@ -149,7 +327,7 @@ namespace HyperFetch
                                 headerEnd = FindHeaderEnd(ms.GetBuffer(), scanFrom, totalLen);
                                 if (headerEnd < 0 && totalLen > MaxHeaderBytes)
                                 {
-                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes);
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes, null);
                                     return;
                                 }
                             }
@@ -167,6 +345,8 @@ namespace HyperFetch
                             int qIdx = rawPath.IndexOf('?');
                             string path = qIdx >= 0 ? rawPath.Substring(0, qIdx) : rawPath;
 
+                            string reqOrigin = null;
+                            string reqToken = null;
                             for (int i = 1; i < lines.Length; i++)
                             {
                                 string line = lines[i];
@@ -178,16 +358,35 @@ namespace HyperFetch
                                         contentLength = parsedLen;
                                     }
                                 }
+                                else if (line.StartsWith("Origin:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    reqOrigin = line.Substring(7).Trim();
+                                }
+                                else if (line.StartsWith("X-Hyperfetch-Token:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    reqToken = line.Substring(19).Trim();
+                                }
                             }
+
+                            if (!IsOriginAllowed(reqOrigin))
+                            {
+                                BridgeDiagnostics.LogThrottled("api_forbidden_origin", 5, "api_forbidden_origin", rawPath, reqOrigin);
+                                WriteResponseBytes(ns, 403, "application/json; charset=utf-8", ForbiddenOriginBodyBytes, null, false);
+                                return;
+                            }
+
+                            string corsOrigin = !string.IsNullOrWhiteSpace(reqOrigin)
+                                ? reqOrigin
+                                : (string.IsNullOrEmpty(_authToken) ? "*" : null);
 
                             if (contentLength < 0)
                             {
-                                WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes);
+                                WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes, corsOrigin);
                                 return;
                             }
                             if (contentLength > MaxBodyBytes)
                             {
-                                WriteResponseBytes(ns, 413, "application/json; charset=utf-8", PayloadTooLargeBodyBytes);
+                                WriteResponseBytes(ns, 413, "application/json; charset=utf-8", PayloadTooLargeBodyBytes, corsOrigin);
                                 return;
                             }
 
@@ -209,21 +408,34 @@ namespace HyperFetch
 
                             if (method == "OPTIONS")
                             {
-                                WriteResponseBytes(ns, 200, "application/json; charset=utf-8", OptionsBodyBytes);
+                                WriteResponseBytes(ns, 200, "application/json; charset=utf-8", OptionsBodyBytes, corsOrigin);
                                 BridgeDiagnostics.LogThrottled("api_options", 15, "api_options_ok", rawPath);
                                 return;
                             }
 
                             if (method == "GET" && (path == "/" || path.StartsWith("/dashboard", StringComparison.OrdinalIgnoreCase)))
                             {
-                                WriteResponseBytes(ns, 200, "text/html; charset=utf-8", DashboardHtmlBytes);
+                                WriteResponseBytes(ns, 200, "text/html; charset=utf-8", _dashboardHtmlBytes, corsOrigin);
                                 return;
                             }
 
                             if (method == "GET" && (path == "/api/ping" || path.StartsWith("/api/ping/", StringComparison.OrdinalIgnoreCase)))
                             {
-                                WriteResponseBytes(ns, 200, "application/json; charset=utf-8", PingBodyBytes);
+                                WriteResponseBytes(ns, 200, "application/json; charset=utf-8", PingBodyBytes, corsOrigin);
                                 BridgeDiagnostics.LogThrottled("api_ping", 15, "api_ping_ok", rawPath);
+                                return;
+                            }
+
+                            if (!IsRequestAuthorized(reqOrigin, reqToken, rawPath))
+                            {
+                                BridgeDiagnostics.LogThrottled("api_unauthorized", 5, "api_unauthorized", rawPath, reqOrigin ?? "");
+                                WriteResponseBytes(ns, 401, "application/json; charset=utf-8", UnauthorizedBodyBytes, corsOrigin);
+                                return;
+                            }
+
+                            if (method == "GET" && (path == "/api/events" || path.StartsWith("/api/events/", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                HandleSseStream(client, ns, corsOrigin);
                                 return;
                             }
 
@@ -234,8 +446,56 @@ namespace HyperFetch
                                 path == "/api/downloads" || path.StartsWith("/api/downloads/", StringComparison.OrdinalIgnoreCase)))
                             {
                                 object statusObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "Hyperfetch" };
-                                WriteResponse(ns, 200, "application/json; charset=utf-8", ser.Serialize(statusObj));
+                                WriteResponse(ns, 200, "application/json; charset=utf-8", ser.Serialize(statusObj), corsOrigin);
                                 BridgeDiagnostics.LogThrottled("api_status", 15, "api_status_ok", rawPath);
+                                return;
+                            }
+
+                            if (method == "POST" && (path == "/api/batch" || path.StartsWith("/api/batch/", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                BatchCapturePayload batch;
+                                try
+                                {
+                                    batch = ser.Deserialize<BatchCapturePayload>(bodyStr);
+                                }
+                                catch
+                                {
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes, corsOrigin);
+                                    return;
+                                }
+                                if (batch == null || batch.urls == null || batch.urls.Length == 0)
+                                {
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", MissingUrlBodyBytes, corsOrigin);
+                                    return;
+                                }
+                                int queued = 0;
+                                if (_onBatchCapture != null)
+                                {
+                                    _onBatchCapture(batch);
+                                    for (int u = 0; u < batch.urls.Length; u++)
+                                    {
+                                        if (!string.IsNullOrWhiteSpace(batch.urls[u]) && !AppConfig.IsExcludedHost(batch.urls[u], null))
+                                            queued++;
+                                    }
+                                }
+                                else if (_onCapture != null)
+                                {
+                                    for (int u = 0; u < batch.urls.Length; u++)
+                                    {
+                                        string rawU = batch.urls[u];
+                                        if (string.IsNullOrWhiteSpace(rawU) || AppConfig.IsExcludedHost(rawU, null)) continue;
+                                        _onCapture(new CapturePayload
+                                        {
+                                            url = rawU.Trim(),
+                                            referer = batch.referer,
+                                            cookies = batch.cookies,
+                                            userAgent = batch.userAgent,
+                                            headers = batch.headers
+                                        });
+                                        queued++;
+                                    }
+                                }
+                                WriteResponse(ns, 200, "application/json; charset=utf-8", "{\"ok\":true,\"queued\":" + queued + "}", corsOrigin);
                                 return;
                             }
 
@@ -249,7 +509,7 @@ namespace HyperFetch
                                 catch
                                 {
                                     BridgeDiagnostics.Log("api_bad_request", "", "invalid_json");
-                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes);
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes, corsOrigin);
                                     return;
                                 }
 
@@ -258,7 +518,7 @@ namespace HyperFetch
                                     if (AppConfig.IsExcludedHost(payload.url, null))
                                     {
                                         BridgeDiagnostics.Log("api_excluded", payload.url, payload.fileName);
-                                        WriteResponseBytes(ns, 400, "application/json; charset=utf-8", ExcludedHostBodyBytes);
+                                        WriteResponseBytes(ns, 400, "application/json; charset=utf-8", ExcludedHostBodyBytes, corsOrigin);
                                         return;
                                     }
 
@@ -267,12 +527,12 @@ namespace HyperFetch
                                     {
                                         _onCapture(payload);
                                     }
-                                    WriteResponseBytes(ns, 200, "application/json; charset=utf-8", CapturedBodyBytes);
+                                    WriteResponseBytes(ns, 200, "application/json; charset=utf-8", CapturedBodyBytes, corsOrigin);
                                 }
                                 else
                                 {
                                     BridgeDiagnostics.Log("api_bad_request", "", "missing_url");
-                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", MissingUrlBodyBytes);
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", MissingUrlBodyBytes, corsOrigin);
                                 }
                                 return;
                             }
@@ -286,23 +546,23 @@ namespace HyperFetch
                                 }
                                 catch
                                 {
-                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes);
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", InvalidJsonBodyBytes, corsOrigin);
                                     return;
                                 }
 
                                 if (act != null && !string.IsNullOrEmpty(act.id) && !string.IsNullOrEmpty(act.action))
                                 {
                                     if (_onAction != null) _onAction(act.id, act.action);
-                                    WriteResponseBytes(ns, 200, "application/json; charset=utf-8", OptionsBodyBytes);
+                                    WriteResponseBytes(ns, 200, "application/json; charset=utf-8", OptionsBodyBytes, corsOrigin);
                                 }
                                 else
                                 {
-                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", BadActionBodyBytes);
+                                    WriteResponseBytes(ns, 400, "application/json; charset=utf-8", BadActionBodyBytes, corsOrigin);
                                 }
                                 return;
                             }
 
-                            WriteResponseBytes(ns, 404, "application/json; charset=utf-8", NotFoundBodyBytes);
+                            WriteResponseBytes(ns, 404, "application/json; charset=utf-8", NotFoundBodyBytes, corsOrigin);
                             BridgeDiagnostics.LogThrottled("api_404", 5, "api_not_found", rawPath, method);
                         }
                     }
@@ -314,9 +574,82 @@ namespace HyperFetch
             }
         }
 
-        private static string GetDarkWebDashboardHtml()
+        private void HandleSseStream(TcpClient client, NetworkStream ns, string corsOrigin)
         {
-            return @"<!DOCTYPE html>
+            SseClient sse = new SseClient(client, ns);
+            lock (_sseLock)
+            {
+                if (_sseClients.Count >= MaxSseClients)
+                {
+                    WriteResponseBytes(ns, 503, "application/json; charset=utf-8", BusyBodyBytes, corsOrigin);
+                    return;
+                }
+                _sseClients.Add(sse);
+            }
+
+            try
+            {
+                StringBuilder hdr = new StringBuilder();
+                hdr.Append("HTTP/1.1 200 OK\r\n");
+                hdr.Append("Content-Type: text/event-stream; charset=utf-8\r\n");
+                if (!string.IsNullOrEmpty(corsOrigin))
+                {
+                    hdr.Append("Access-Control-Allow-Origin: ").Append(corsOrigin).Append("\r\n");
+                    if (corsOrigin != "*") hdr.Append("Vary: Origin\r\n");
+                }
+                hdr.Append("Access-Control-Allow-Private-Network: true\r\n");
+                hdr.Append("Cache-Control: no-cache\r\n");
+                hdr.Append("Connection: keep-alive\r\n\r\n");
+                byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr.ToString());
+
+                JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                object initObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "Hyperfetch" };
+                byte[] initData = Encoding.UTF8.GetBytes("data: " + ser.Serialize(initObj) + "\n\n");
+
+                lock (sse.WriteLock)
+                {
+                    ns.Write(hdrBytes, 0, hdrBytes.Length);
+                    ns.Write(initData, 0, initData.Length);
+                    ns.Flush();
+                }
+
+                byte[] heartbeat = Encoding.ASCII.GetBytes(": ping\n\n");
+                long lastPingMs = _sseClock.ElapsedMilliseconds;
+                while (_running)
+                {
+                    if (client.Client.Poll(200000, SelectMode.SelectRead))
+                    {
+                        if (client.Client.Available == 0) break;
+                        byte[] drain = new byte[64];
+                        int r = ns.Read(drain, 0, drain.Length);
+                        if (r <= 0) break;
+                    }
+                    long now = _sseClock.ElapsedMilliseconds;
+                    if (now - lastPingMs >= 15000)
+                    {
+                        lastPingMs = now;
+                        lock (sse.WriteLock)
+                        {
+                            ns.Write(heartbeat, 0, heartbeat.Length);
+                            ns.Flush();
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                lock (_sseLock)
+                {
+                    _sseClients.Remove(sse);
+                }
+            }
+        }
+
+        private static string GetDarkWebDashboardHtml(string authToken)
+        {
+            string safeToken = (authToken ?? "").Replace("\\", "").Replace("\"", "").Replace("'", "");
+            string html = @"<!DOCTYPE html>
 <html lang=""en"">
 <head>
 <meta charset=""UTF-8"">
@@ -608,6 +941,28 @@ namespace HyperFetch
     <div class=""bar-add"">
       <input type=""text"" id=""urlInput"" placeholder=""Paste direct HTTP/HTTPS URL to accelerate with multi-segment work stealing..."">
       <button onclick=""addDownload()"">+ Add Download</button>
+      <button class=""sec"" onclick=""toggleBatch()"">Batch</button>
+    </div>
+    <div id=""batchPanel"" class=""bar-add"" style=""display:none;flex-direction:column;gap:8px"">
+      <textarea id=""batchInput"" rows=""3"" style=""width:100%;background:var(--bg-canvas);border:1px solid var(--border);color:var(--text-main);border-radius:8px;padding:8px;font-family:inherit"" placeholder=""One URL per line, supports ranges like https://host/part[01-10].rar""></textarea>
+      <div style=""display:flex;justify-content:flex-end;gap:8px"">
+        <button class=""sec"" onclick=""toggleBatch()"">Cancel</button>
+        <button onclick=""addBatch()"">Queue Batch</button>
+      </div>
+    </div>
+    <div class=""bar-add"" style=""padding:8px 14px"">
+      <input type=""text"" id=""searchBox"" oninput=""renderLast()"" placeholder=""Filter by filename or URL..."">
+      <select id=""catFilter"" class=""ctrl-sel"" onchange=""renderLast()"">
+        <option value=""All"">All Categories</option>
+        <option value=""Unfinished"">Unfinished</option>
+        <option value=""Finished"">Finished</option>
+        <option value=""Programs"">Programs</option>
+        <option value=""Compressed"">Compressed</option>
+        <option value=""Video"">Video</option>
+        <option value=""Music"">Music</option>
+        <option value=""Documents"">Documents</option>
+        <option value=""General"">General</option>
+      </select>
     </div>
     <main class=""table-card"">
       <table>
@@ -628,6 +983,12 @@ namespace HyperFetch
     </main>
   </div>
 <script>
+const HF_TOKEN = ""__HF_TOKEN__"";
+function apiHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (HF_TOKEN) h['X-Hyperfetch-Token'] = HF_TOKEN;
+  return h;
+}
 function escHtml(s) {
   return String(s == null ? '' : s)
     .replace(/&/g, '&amp;')
@@ -643,13 +1004,30 @@ function fmtBytes(b) {
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return (i === 0 ? v : v.toFixed(2)) + ' ' + u[i];
 }
+function toggleBatch() {
+  const el = document.getElementById('batchPanel');
+  el.style.display = el.style.display === 'none' ? 'flex' : 'none';
+}
+async function addBatch() {
+  const txt = document.getElementById('batchInput').value;
+  const urls = txt.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (urls.length === 0) return;
+  await fetch('/api/batch', {
+    method: 'POST',
+    headers: apiHeaders({'Content-Type':'application/json'}),
+    body: JSON.stringify({ urls })
+  });
+  document.getElementById('batchInput').value = '';
+  toggleBatch();
+  poll();
+}
 async function addDownload() {
   const inp = document.getElementById('urlInput');
   const url = inp.value.trim();
   if (!url) return;
   await fetch('/api/downloads', {
     method: 'POST',
-    headers: {'Content-Type':'application/json'},
+    headers: apiHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ url })
   });
   inp.value = '';
@@ -658,7 +1036,7 @@ async function addDownload() {
 async function sendAct(id, action) {
   await fetch('/api/action', {
     method: 'POST',
-    headers: {'Content-Type':'application/json'},
+    headers: apiHeaders({'Content-Type':'application/json'}),
     body: JSON.stringify({ id, action })
   });
   poll();
@@ -667,15 +1045,90 @@ document.getElementById('urlInput').addEventListener('keydown', function(e) {
   if (e.key === 'Enter') addDownload();
 });
 let currentTheme = 'Dark';
+let lastPayload = null;
 function toggleWebTheme() {
   const next = currentTheme === 'Light' ? 'Dark' : 'Light';
   sendAct('global', 'theme:' + next);
 }
+function applyStatusPayload(d) {
+  if (!d) return;
+  lastPayload = d;
+  currentTheme = d.themeMode || 'Dark';
+  document.documentElement.setAttribute('data-theme', currentTheme === 'Light' ? 'light' : 'dark');
+  document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
+  const selSpeed = document.getElementById('selSpeed');
+  if (selSpeed && document.activeElement !== selSpeed && typeof d.speedLimitKbps === 'number') {
+    selSpeed.value = String(d.speedLimitKbps);
+  }
+  document.getElementById('hdrStats').textContent =
+    `Active: ${d.activeDownloads || 0} | Total Queue: ${(d.downloads || []).length} | Port: ${d.port}`;
+  const tbody = document.getElementById('rows');
+  const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+  const cat = document.getElementById('catFilter').value || 'All';
+  const list = (d.downloads || []).filter(it => {
+    if (q && !(String(it.FileName || '').toLowerCase().includes(q) || String(it.Url || '').toLowerCase().includes(q))) return false;
+    if (cat === 'Finished') return it.Status === 'Completed';
+    if (cat === 'Unfinished') return it.Status !== 'Completed';
+    if (cat !== 'All') return String(it.Category || '').toLowerCase() === cat.toLowerCase();
+    return true;
+  });
+  if (list.length === 0) {
+    tbody.innerHTML = `<tr><td colspan=""8"" style=""color:var(--text-muted);text-align:center;padding:30px"">Queue is empty. Paste a URL above or click any download link in Chrome.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list.map(it => {
+    const pct = Math.max(0, Math.min(100, Number(it.ProgressPercent) || 0)).toFixed(1);
+    const done = it.Status === 'Completed';
+    const verifying = it.Status === 'Verifying';
+    const active = it.Status === 'Downloading' || it.Status === 'Connecting';
+    const paused = it.Status === 'Paused';
+    const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (it.Status === 'Error' ? 'error' : ''))));
+    const stLabel = verifying ? 'Verifying...' : (it.Status || '');
+    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-');
+    const toggleDisabled = (verifying || done) ? 'disabled' : '';
+    const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
+    const segs = it.Segments || [];
+    let segBars = '';
+    if (verifying) {
+      segBars = `<div class=""seg-map""><div class=""prog-fill verifying"" style=""position:absolute;inset:0;height:100%;border-radius:0""></div></div>`;
+    } else if (it.TotalBytes > 0 && segs.length > 0) {
+      segBars = `<div class=""seg-map"">` + segs.map(s => {
+        const left = (s.StartByte / it.TotalBytes * 100).toFixed(2);
+        const w = Math.max(0, (Math.min(s.CurrentByte, s.EndByte + 1) - s.StartByte) / it.TotalBytes * 100).toFixed(2);
+        return `<div style=""position:absolute;left:${left}%;width:${w}%;top:0;bottom:0;background:var(--accent)""></div>`;
+      }).join('') + `</div>`;
+    }
+    const idAttr = escHtml(it.Id);
+    const errNote = it.ErrorMessage ? `<div style=""color:var(--danger);font-size:11px;margin-top:3px"">${escHtml(it.ErrorMessage)}</div>` : '';
+    const shaNote = it.Sha256 ? `<div style=""color:var(--text-muted);font-size:10.5px;margin-top:2px"">SHA-256: ${escHtml(it.Sha256.slice(0, 16))}...</div>` : '';
+    return `<tr>
+      <td><strong>${escHtml(it.FileName)}</strong>${segBars}${errNote}${shaNote}</td>
+      <td>${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)}</td>
+      <td><span class=""status-pill ${stClass}"">${escHtml(stLabel)}</span></td>
+      <td>
+        <div class=""prog-track"">
+          <div class=""prog-fill ${done ? 'done' : (verifying ? 'verifying' : '')}"" style=""width:${pct}%""></div>
+          <div class=""prog-label"">${pct}%</div>
+        </div>
+      </td>
+      <td>${speedLabel}</td>
+      <td>${segs.length} / ${Number(it.MaxConnections) || 0}</td>
+      <td>${escHtml(it.Category)}</td>
+      <td>
+        <div class=""act-group"">
+          <button class=""sec"" ${toggleDisabled} onclick=""sendAct('${idAttr}','toggle')"">${toggleLabel}</button>
+          <button class=""danger"" onclick=""sendAct('${idAttr}','delete')"">Delete</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+function renderLast() { if (lastPayload) applyStatusPayload(lastPayload); }
 let pollInFlight = false;
 let pollTimer = null;
 function scheduleNextPoll() {
   if (pollTimer) clearTimeout(pollTimer);
-  pollTimer = setTimeout(poll, document.hidden ? 2500 : 600);
+  pollTimer = setTimeout(poll, document.hidden ? 2500 : 1200);
 }
 document.addEventListener('visibilitychange', function() {
   if (!document.hidden) poll();
@@ -686,67 +1139,9 @@ async function poll() {
   const ctrl = new AbortController();
   const timeoutId = setTimeout(() => ctrl.abort(), 3000);
   try {
-    const r = await fetch('/api/downloads', { cache: 'no-store', signal: ctrl.signal });
+    const r = await fetch('/api/downloads', { cache: 'no-store', headers: apiHeaders(), signal: ctrl.signal });
     const d = await r.json();
-    currentTheme = d.themeMode || 'Dark';
-    document.documentElement.setAttribute('data-theme', currentTheme === 'Light' ? 'light' : 'dark');
-    document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
-    const selSpeed = document.getElementById('selSpeed');
-    if (selSpeed && document.activeElement !== selSpeed && typeof d.speedLimitKbps === 'number') {
-      selSpeed.value = String(d.speedLimitKbps);
-    }
-    document.getElementById('hdrStats').textContent =
-      `Active: ${d.activeDownloads || 0} | Total Queue: ${(d.downloads || []).length} | Port: ${d.port}`;
-    const tbody = document.getElementById('rows');
-    const list = d.downloads || [];
-    if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan=""8"" style=""color:var(--text-muted);text-align:center;padding:30px"">Queue is empty. Paste a URL above or click any download link in Chrome.</td></tr>`;
-      return;
-    }
-    tbody.innerHTML = list.map(it => {
-      const pct = Math.max(0, Math.min(100, Number(it.ProgressPercent) || 0)).toFixed(1);
-      const done = it.Status === 'Completed';
-      const verifying = it.Status === 'Verifying';
-      const active = it.Status === 'Downloading' || it.Status === 'Connecting';
-      const paused = it.Status === 'Paused';
-      const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (it.Status === 'Error' ? 'error' : ''))));
-      const stLabel = verifying ? 'Verifying...' : (it.Status || '');
-      const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-');
-      const toggleDisabled = (verifying || done) ? 'disabled' : '';
-      const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
-      const segs = it.Segments || [];
-      let segBars = '';
-      if (verifying) {
-        segBars = `<div class=""seg-map""><div class=""prog-fill verifying"" style=""position:absolute;inset:0;height:100%;border-radius:0""></div></div>`;
-      } else if (it.TotalBytes > 0 && segs.length > 0) {
-        segBars = `<div class=""seg-map"">` + segs.map(s => {
-          const left = (s.StartByte / it.TotalBytes * 100).toFixed(2);
-          const w = Math.max(0, (Math.min(s.CurrentByte, s.EndByte + 1) - s.StartByte) / it.TotalBytes * 100).toFixed(2);
-          return `<div style=""position:absolute;left:${left}%;width:${w}%;top:0;bottom:0;background:var(--accent)""></div>`;
-        }).join('') + `</div>`;
-      }
-      const idAttr = escHtml(it.Id);
-      return `<tr>
-        <td><strong>${escHtml(it.FileName)}</strong>${segBars}</td>
-        <td>${fmtBytes(it.DownloadedBytes)} / ${fmtBytes(it.TotalBytes)}</td>
-        <td><span class=""status-pill ${stClass}"">${escHtml(stLabel)}</span></td>
-        <td>
-          <div class=""prog-track"">
-            <div class=""prog-fill ${done ? 'done' : (verifying ? 'verifying' : '')}"" style=""width:${pct}%""></div>
-            <div class=""prog-label"">${pct}%</div>
-          </div>
-        </td>
-        <td>${speedLabel}</td>
-        <td>${segs.length} / ${Number(it.MaxConnections) || 0}</td>
-        <td>${escHtml(it.Category)}</td>
-        <td>
-          <div class=""act-group"">
-            <button class=""sec"" ${toggleDisabled} onclick=""sendAct('${idAttr}','toggle')"">${toggleLabel}</button>
-            <button class=""danger"" onclick=""sendAct('${idAttr}','delete')"">Delete</button>
-          </div>
-        </td>
-      </tr>`;
-    }).join('');
+    applyStatusPayload(d);
   } catch {}
   finally {
     clearTimeout(timeoutId);
@@ -754,10 +1149,18 @@ async function poll() {
     scheduleNextPoll();
   }
 }
+try {
+  const sseUrl = HF_TOKEN ? ('/api/events?token=' + encodeURIComponent(HF_TOKEN)) : '/api/events';
+  const es = new EventSource(sseUrl);
+  es.onmessage = function(ev) {
+    try { applyStatusPayload(JSON.parse(ev.data)); } catch {}
+  };
+} catch {}
 poll();
 </script>
 </body>
 </html>";
+            return html.Replace("__HF_TOKEN__", safeToken);
         }
 
         private static int FindHeaderEnd(byte[] data, int startIndex, int length)
@@ -771,13 +1174,13 @@ poll();
             return -1;
         }
 
-        private static void WriteResponse(NetworkStream ns, int statusCode, string contentType, string bodyText)
+        private static void WriteResponse(NetworkStream ns, int statusCode, string contentType, string bodyText, string corsOrigin = "*")
         {
             byte[] bodyBytes = Encoding.UTF8.GetBytes(bodyText ?? "");
-            WriteResponseBytes(ns, statusCode, contentType, bodyBytes);
+            WriteResponseBytes(ns, statusCode, contentType, bodyBytes, corsOrigin);
         }
 
-        private static void WriteResponseBytes(NetworkStream ns, int statusCode, string contentType, byte[] bodyBytes)
+        private static void WriteResponseBytes(NetworkStream ns, int statusCode, string contentType, byte[] bodyBytes, string corsOrigin = "*", bool allowPna = true)
         {
             if (bodyBytes == null) bodyBytes = new byte[0];
             string statusText;
@@ -785,28 +1188,37 @@ poll();
             {
                 case 200: statusText = "OK"; break;
                 case 400: statusText = "Bad Request"; break;
+                case 401: statusText = "Unauthorized"; break;
+                case 403: statusText = "Forbidden"; break;
                 case 413: statusText = "Payload Too Large"; break;
+                case 503: statusText = "Service Unavailable"; break;
                 default: statusText = "Not Found"; break;
             }
-            string header =
-                "HTTP/1.1 " + statusCode + " " + statusText + "\r\n" +
-                "Content-Type: " + contentType + "\r\n" +
-                "Access-Control-Allow-Origin: *\r\n" +
-                "Access-Control-Allow-Private-Network: true\r\n" +
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Content-Type, Access-Control-Request-Private-Network\r\n" +
-                "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
-                "Pragma: no-cache\r\n" +
-                "Content-Length: " + bodyBytes.Length + "\r\n" +
-                "Connection: close\r\n\r\n";
-            byte[] headerBytes = Encoding.ASCII.GetBytes(header);
-            byte[] packet = new byte[headerBytes.Length + bodyBytes.Length];
-            Buffer.BlockCopy(headerBytes, 0, packet, 0, headerBytes.Length);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("HTTP/1.1 ").Append(statusCode).Append(' ').Append(statusText).Append("\r\n");
+            sb.Append("Content-Type: ").Append(contentType).Append("\r\n");
+            if (!string.IsNullOrEmpty(corsOrigin))
+            {
+                sb.Append("Access-Control-Allow-Origin: ").Append(corsOrigin).Append("\r\n");
+                if (corsOrigin != "*") sb.Append("Vary: Origin\r\n");
+            }
+            if (allowPna)
+            {
+                sb.Append("Access-Control-Allow-Private-Network: true\r\n");
+                sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+                sb.Append("Access-Control-Allow-Headers: Content-Type, X-Hyperfetch-Token, Access-Control-Request-Private-Network\r\n");
+            }
+            sb.Append("Cache-Control: no-store, no-cache, must-revalidate\r\n");
+            sb.Append("Pragma: no-cache\r\n");
+            sb.Append("Content-Length: ").Append(bodyBytes.Length).Append("\r\n");
+            sb.Append("Connection: close\r\n\r\n");
+
+            byte[] headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
+            ns.Write(headerBytes, 0, headerBytes.Length);
             if (bodyBytes.Length > 0)
             {
-                Buffer.BlockCopy(bodyBytes, 0, packet, headerBytes.Length, bodyBytes.Length);
+                ns.Write(bodyBytes, 0, bodyBytes.Length);
             }
-            ns.Write(packet, 0, packet.Length);
             ns.Flush();
         }
 
@@ -840,7 +1252,8 @@ poll();
                 if (target.IsDisposed || target.Disposing) return false;
                 if (!target.IsHandleCreated)
                 {
-                    _pending.Add(action);
+                    if (_pending.Count < 256)
+                        _pending.Add(action);
                     return false;
                 }
                 if (_pending.Count > 0)
@@ -997,6 +1410,8 @@ poll();
     {
         public const string NativeHostName = "com.hyperfetch.host";
         public const string FixedExtensionId = "ehccogpojikjgjnghicfgamaikkcnkpo";
+        public const string FirefoxExtensionId = "hyperfetch@hyperfetch.app";
+        public const string FirefoxExtensionUuidFallback = "hyperfetch@hyperfetch.app";
 
         public static string ComputePathExtensionId(string unpackedDir)
         {
@@ -1056,6 +1471,19 @@ poll();
 
             File.WriteAllText(msgHostJsonPath, hostManifest, new UTF8Encoding(false));
 
+            string ffHostJsonPath = Path.Combine(baseDir, "HyperFetchHost_firefox.json");
+            string ffHostManifest =
+                "{\r\n" +
+                "  \"name\": \"" + NativeHostName + "\",\r\n" +
+                "  \"description\": \"Hyperfetch Native Messaging Host Bridge\",\r\n" +
+                "  \"path\": \"" + escapedExe + "\",\r\n" +
+                "  \"type\": \"stdio\",\r\n" +
+                "  \"allowed_extensions\": [\r\n" +
+                "    \"" + FirefoxExtensionId + "\"\r\n" +
+                "  ]\r\n" +
+                "}\r\n";
+            File.WriteAllText(ffHostJsonPath, ffHostManifest, new UTF8Encoding(false));
+
             string[] regPaths = new string[]
             {
                 @"Software\Google\Chrome\NativeMessagingHosts\" + NativeHostName,
@@ -1074,6 +1502,15 @@ poll();
                     }
                 }
             }
+
+            try
+            {
+                using (RegistryKey ffKey = Registry.CurrentUser.CreateSubKey(@"Software\Mozilla\NativeMessagingHosts\" + NativeHostName))
+                {
+                    if (ffKey != null) ffKey.SetValue("", ffHostJsonPath, RegistryValueKind.String);
+                }
+            }
+            catch { }
 
             string zipPath = Path.Combine(baseDir, "HyperFetchExt.zip");
             string tmpZipPath = zipPath + ".tmp." + System.Diagnostics.Process.GetCurrentProcess().Id;

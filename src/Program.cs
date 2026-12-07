@@ -19,9 +19,27 @@ namespace HyperFetch
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        private static void EnableHighDpi()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
+            EnableHighDpi();
             IconFactory.EnsureAppUserModelId();
             WebRequest.DefaultWebProxy = null;
             ServicePointManager.SecurityProtocol =

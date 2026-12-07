@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
@@ -308,11 +309,16 @@ namespace HyperFetch
         /// </summary>
         public static bool ValidateCompletedBinary(string path, out string problem)
         {
+            return ValidateCompletedBinary(path, path, out problem);
+        }
+
+        public static bool ValidateCompletedBinary(string actualPath, string logicalPathForExt, out string problem)
+        {
             problem = null;
 
-            string ext = Path.GetExtension(path ?? "");
+            string ext = Path.GetExtension(logicalPathForExt ?? actualPath ?? "");
             if (string.IsNullOrEmpty(ext)) return true;
-            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return true;
+            if (string.IsNullOrEmpty(actualPath) || !File.Exists(actualPath)) return true;
 
             bool isPeExt = PortableExecutableExtensions.Contains(ext);
             bool isBinaryExt = BinaryNonHtmlExtensions.Contains(ext);
@@ -320,12 +326,12 @@ namespace HyperFetch
 
             try
             {
-                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (FileStream fs = new FileStream(actualPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     long length = fs.Length;
                     if (isBinaryExt && LooksLikeHtmlDocument(fs, length))
                     {
-                        problem = "Downloaded file is an HTML webpage instead of the expected binary file (" + Path.GetFileName(path) + ").";
+                        problem = "Downloaded file is an HTML webpage instead of the expected binary file (" + Path.GetFileName(logicalPathForExt ?? actualPath) + ").";
                         return false;
                     }
 
@@ -546,7 +552,7 @@ namespace HyperFetch
     public static class AppConstants
     {
         public const string AppName = "Hyperfetch";
-        public const string Version = "1.2.6";
+        public const string Version = "1.3.0";
         public const int DefaultPort = 10014;
         public const int DefaultConnections = 8;
         public const string ShowWindowEventName = "Local\\HyperFetch_ShowWindow_Event";
@@ -657,6 +663,24 @@ namespace HyperFetch
         public string ServerLocation { get; set; }
         public int? LatencyMs { get; set; }
 
+        /// <summary>When true, bytes are written to SavePath + ".hfpart" until verification succeeds.</summary>
+        public bool UsePartFile { get; set; }
+
+        /// <summary>Optional per-item speed cap in KB/s (0 = unlimited).</summary>
+        public int SpeedLimitKbps { get; set; }
+
+        /// <summary>Higher numbers start earlier when queued downloads wait for a concurrency slot.</summary>
+        public int Priority { get; set; }
+
+        /// <summary>Name of the share resolver that expanded this item, if any.</summary>
+        public string ResolverName { get; set; }
+
+        /// <summary>True when the URL is an HLS (.m3u8) playlist handled by HlsDownloader.</summary>
+        public bool IsHlsStream { get; set; }
+
+        /// <summary>Summary of post-download automation (Defender scan / archive extraction).</summary>
+        public string PostActionStatus { get; set; }
+
         public DownloadItem()
         {
             Id = Guid.NewGuid().ToString("N");
@@ -680,6 +704,27 @@ namespace HyperFetch
         public string MetaFilePath
         {
             get { return SavePath + ".hyperfetch.json"; }
+        }
+
+        public string PartFilePath
+        {
+            get { return string.IsNullOrEmpty(SavePath) ? SavePath : (SavePath + ".hfpart"); }
+        }
+    }
+
+    public class HostRule
+    {
+        public string HostPattern { get; set; }
+        public int MaxConnections { get; set; }
+        public int SpeedLimitKbps { get; set; }
+        public string ProxyUrl { get; set; }
+        public string AuthHeader { get; set; }
+
+        public HostRule()
+        {
+            HostPattern = "";
+            ProxyUrl = "";
+            AuthHeader = "";
         }
     }
 
@@ -767,6 +812,22 @@ namespace HyperFetch
         /// Set a new value when Gofile rotates it (the symptom is error-notPremium).</summary>
         public string GofileWtSalt { get; set; }
 
+        public int MaxConcurrentDownloads { get; set; }
+        public bool UseTempPartFile { get; set; }
+        public string BridgeAuthToken { get; set; }
+        public bool UseSystemProxy { get; set; }
+        public List<HostRule> HostRules { get; set; }
+        public bool ClipboardMonitorEnabled { get; set; }
+        public bool SchedulerEnabled { get; set; }
+        public int ScheduleStartHour { get; set; }
+        public int ScheduleEndHour { get; set; }
+        public int ScheduleSpeedLimitKbps { get; set; }
+        public bool AutoExtractArchives { get; set; }
+        public bool DefenderScanOnComplete { get; set; }
+        public string PostQueueAction { get; set; }
+        public string UpdateRepo { get; set; }
+        public Dictionary<string, string> CategoryFolders { get; set; }
+        public Dictionary<string, string> CategoryExtensions { get; set; }
 
         public AppConfig()
         {
@@ -788,6 +849,22 @@ namespace HyperFetch
             ProxyForAllRequests = false;
             GofileToken = "";
             GofileWtSalt = Gofile.DefaultWtSalt;
+            MaxConcurrentDownloads = 3;
+            UseTempPartFile = true;
+            BridgeAuthToken = "";
+            UseSystemProxy = false;
+            HostRules = new List<HostRule>();
+            ClipboardMonitorEnabled = false;
+            SchedulerEnabled = false;
+            ScheduleStartHour = 0;
+            ScheduleEndHour = 6;
+            ScheduleSpeedLimitKbps = 0;
+            AutoExtractArchives = false;
+            DefenderScanOnComplete = false;
+            PostQueueAction = "None";
+            UpdateRepo = "";
+            CategoryFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            CategoryExtensions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         }
 
         private static readonly char[] HostSeparators = new char[] { ' ', ',', ';', '\r', '\n', '\t' };
@@ -868,14 +945,48 @@ namespace HyperFetch
 
         public static string GetCategory(string fileName)
         {
+            return GetCategory(fileName, null);
+        }
+
+        public static string GetCategory(string fileName, AppConfig config)
+        {
             string ext = Path.GetExtension(fileName ?? "");
             if (string.IsNullOrEmpty(ext)) return "General";
+            if (config != null && config.CategoryExtensions != null && config.CategoryExtensions.Count > 0)
+            {
+                string bare = ext.TrimStart('.').ToLowerInvariant();
+                foreach (KeyValuePair<string, string> kv in config.CategoryExtensions)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                    string[] parts = kv.Value.Split(new char[] { ' ', ',', ';', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string p = parts[i].Trim().TrimStart('.').ToLowerInvariant();
+                        if (p == bare) return kv.Key.Trim();
+                    }
+                }
+            }
             if (CompressedExt.Contains(ext)) return "Compressed";
             if (ProgramsExt.Contains(ext)) return "Programs";
             if (VideoExt.Contains(ext)) return "Video";
             if (MusicExt.Contains(ext)) return "Music";
             if (DocsExt.Contains(ext)) return "Documents";
             return "General";
+        }
+
+        public static string ResolveCategoryFolder(string category, AppConfig config)
+        {
+            string baseDir = (config != null && !string.IsNullOrWhiteSpace(config.BaseDownloadDir))
+                ? config.BaseDownloadDir
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HyperFetch");
+            string cat = string.IsNullOrWhiteSpace(category) ? "General" : category.Trim();
+            if (config != null && config.CategoryFolders != null)
+            {
+                string custom;
+                if (config.CategoryFolders.TryGetValue(cat, out custom) && !string.IsNullOrWhiteSpace(custom))
+                    return custom.Trim();
+            }
+            return Path.Combine(baseDir, cat);
         }
 
         private static readonly string[] SizeUnits = new string[] { "B", "KB", "MB", "GB", "TB" };
@@ -990,6 +1101,16 @@ namespace HyperFetch
             return ser;
         }
 
+        public static string GenerateRandomToken()
+        {
+            byte[] buf = new byte[16];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(buf);
+            }
+            return FormatUtils.ToHex(buf);
+        }
+
         public static AppConfig LoadConfig()
         {
             lock (SyncRoot)
@@ -1002,15 +1123,44 @@ namespace HyperFetch
                         AppConfig cfg = CreateSerializer().Deserialize<AppConfig>(json);
                         if (cfg != null)
                         {
+                            bool dirty = false;
                             cfg.DefaultConnections = cfg.DefaultConnections <= 0
                                 ? AppConstants.DefaultConnections
                                 : Math.Max(1, Math.Min(32, cfg.DefaultConnections));
+                            cfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads <= 0
+                                ? 3
+                                : Math.Max(1, Math.Min(16, cfg.MaxConcurrentDownloads));
+                            if (json.IndexOf("\"UseTempPartFile\"", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                cfg.UseTempPartFile = true;
+                                dirty = true;
+                            }
+                            if (string.IsNullOrWhiteSpace(cfg.BridgeAuthToken))
+                            {
+                                cfg.BridgeAuthToken = GenerateRandomToken();
+                                dirty = true;
+                            }
+                            if (cfg.HostRules == null) cfg.HostRules = new List<HostRule>();
+                            if (cfg.CategoryFolders == null)
+                                cfg.CategoryFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            else
+                                cfg.CategoryFolders = new Dictionary<string, string>(cfg.CategoryFolders, StringComparer.OrdinalIgnoreCase);
+                            if (cfg.CategoryExtensions == null)
+                                cfg.CategoryExtensions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                            else
+                                cfg.CategoryExtensions = new Dictionary<string, string>(cfg.CategoryExtensions, StringComparer.OrdinalIgnoreCase);
+                            if (string.IsNullOrWhiteSpace(cfg.PostQueueAction)) cfg.PostQueueAction = "None";
+                            cfg.ScheduleStartHour = Math.Max(0, Math.Min(23, cfg.ScheduleStartHour));
+                            cfg.ScheduleEndHour = Math.Max(0, Math.Min(23, cfg.ScheduleEndHour));
+                            if (cfg.ScheduleSpeedLimitKbps < 0) cfg.ScheduleSpeedLimitKbps = 0;
+                            if (dirty) SaveConfig(cfg);
                             return cfg;
                         }
                     }
                 }
                 catch { }
                 AppConfig def = new AppConfig();
+                def.BridgeAuthToken = GenerateRandomToken();
                 SaveConfig(def);
                 return def;
             }
@@ -1137,6 +1287,24 @@ namespace HyperFetch
                 string tmp = meta + ".tmp";
                 if (File.Exists(tmp))
                     File.Delete(tmp);
+            }
+            catch { }
+        }
+
+        public static void DeleteDownloadFilesOnDisk(DownloadItem item)
+        {
+            if (item == null) return;
+            DeleteItemMeta(item);
+            try
+            {
+                if (!string.IsNullOrEmpty(item.PartFilePath) && File.Exists(item.PartFilePath))
+                    File.Delete(item.PartFilePath);
+            }
+            catch { }
+            try
+            {
+                if (!string.IsNullOrEmpty(item.SavePath) && File.Exists(item.SavePath))
+                    File.Delete(item.SavePath);
             }
             catch { }
         }

@@ -17,6 +17,7 @@ namespace HyperFetchHost
         private static readonly JavaScriptSerializer Json = CreateSerializer();
         private static readonly object PortCacheLock = new object();
         private static int _cachedPort = DefaultPort;
+        private static string _cachedToken = "";
         private static DateTime _cachedConfigMtimeUtc = DateTime.MinValue;
         private static bool _cachedConfigExists;
 
@@ -49,13 +50,28 @@ namespace HyperFetchHost
 
                         if (type == "ping" || type == "handshake")
                         {
+                            int port = GetConfiguredPort();
+                            string tok = GetConfiguredToken();
                             WriteNativeMessage(stdout, Json.Serialize(new
                             {
                                 ok = true,
                                 type = "pong",
                                 host = "HyperFetchHost.exe",
-                                version = "1.0.0",
+                                version = "1.1.0",
+                                port = port,
+                                token = tok,
                                 daemonAlive = IsDaemonAlive()
+                            }));
+                        }
+                        else if (type == "batch")
+                        {
+                            EnsureDaemonRunning();
+                            bool forwarded = ForwardToDaemonEndpoint("/api/batch", rawMsg);
+                            WriteNativeMessage(stdout, Json.Serialize(new
+                            {
+                                ok = forwarded,
+                                type = "batch_ack",
+                                status = forwarded ? "captured" : "daemon_unreachable"
                             }));
                         }
                         else if (type == "download" || !string.IsNullOrEmpty(url))
@@ -140,7 +156,7 @@ namespace HyperFetchHost
             }
         }
 
-        private static int GetConfiguredPort()
+        private static void RefreshConfigCache()
         {
             try
             {
@@ -151,11 +167,10 @@ namespace HyperFetchHost
                 lock (PortCacheLock)
                 {
                     if (exists == _cachedConfigExists && mtime == _cachedConfigMtimeUtc)
-                    {
-                        return _cachedPort;
-                    }
+                        return;
 
                     int resolved = DefaultPort;
+                    string resolvedTok = "";
                     if (exists)
                     {
                         Dictionary<string, object> d = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(cfgPath));
@@ -164,20 +179,34 @@ namespace HyperFetchHost
                         {
                             int candidate = Convert.ToInt32(portObj);
                             if (candidate > 0 && candidate <= 65535)
-                            {
                                 resolved = candidate;
-                            }
+                        }
+                        object tokObj;
+                        if (d != null && d.TryGetValue("BridgeAuthToken", out tokObj) && tokObj != null)
+                        {
+                            resolvedTok = tokObj.ToString().Trim();
                         }
                     }
 
                     _cachedConfigExists = exists;
                     _cachedConfigMtimeUtc = mtime;
                     _cachedPort = resolved;
-                    return resolved;
+                    _cachedToken = resolvedTok;
                 }
             }
             catch { }
-            return DefaultPort;
+        }
+
+        private static int GetConfiguredPort()
+        {
+            RefreshConfigCache();
+            lock (PortCacheLock) { return _cachedPort; }
+        }
+
+        private static string GetConfiguredToken()
+        {
+            RefreshConfigCache();
+            lock (PortCacheLock) { return _cachedToken ?? ""; }
         }
 
         private static HttpWebRequest CreateLoopbackRequest(string url, string method, int timeoutMs)
@@ -244,13 +273,21 @@ namespace HyperFetchHost
 
         private static bool ForwardToDaemon(string rawJson)
         {
+            return ForwardToDaemonEndpoint("/api/downloads", rawJson);
+        }
+
+        private static bool ForwardToDaemonEndpoint(string endpoint, string rawJson)
+        {
             try
             {
                 int port = GetConfiguredPort();
+                string token = GetConfiguredToken();
                 byte[] body = Encoding.UTF8.GetBytes(rawJson);
-                HttpWebRequest req = CreateLoopbackRequest("http://127.0.0.1:" + port + "/api/downloads", "POST", 4000);
+                HttpWebRequest req = CreateLoopbackRequest("http://127.0.0.1:" + port + endpoint, "POST", 4000);
                 req.ContentType = "application/json; charset=utf-8";
                 req.ContentLength = body.Length;
+                if (!string.IsNullOrEmpty(token))
+                    req.Headers["X-Hyperfetch-Token"] = token;
                 using (Stream s = req.GetRequestStream())
                 {
                     s.Write(body, 0, body.Length);

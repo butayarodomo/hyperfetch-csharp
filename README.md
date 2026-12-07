@@ -1,16 +1,17 @@
 # Hyperfetch (C# / .NET Framework 4.x)
 
-Hyperfetch v1.2.6 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
+Hyperfetch v1.3.0 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
 
 ## Features
 
-- **Multi-Segment Download Engine & Dynamic Work-Stealing** (`src/DownloadEngine.cs`): Splits range-capable transfers across parallel connections (default `8`), dynamically splitting the largest remaining segment when workers finish early. Includes token-bucket global speed limiting (`GlobalSpeedLimiter`), `If-Range` / validator-checked resume, adaptive connection throttling on HTTP `429`/`503`, `403` concurrency backoff, and transparent fallback to single-stream mode when servers ignore `Range` headers.
-- **Gofile Share Resolution** (`src/Gofile.cs`): Resolves `gofile.io/d/<id>` share URLs via guest/custom account tokens, dynamic `X-Website-Token` generation, optional API-scoped HTTP proxy support (`ProxyUrl` / `ProxyForAllRequests`), and HTML-vs-binary guards so share pages are never written as corrupt binaries.
-- **SHA-256 & PE Integrity Verification** (`src/Integrity.cs`, `src/Models.cs`): Captures server `Digest` / `Content-MD5` headers or user-supplied digests, computes whole-file SHA-256 hashes, spot-checks partial files before resuming, verifies available disk space, and structurally validates Portable Executable (`.exe`, `.dll`, `.sys`, etc.) section bounds (`FileIntegrity.ValidateCompletedBinary`).
-- **Dark & Light WinForms Desktop UI & Hex Core Icon** (`src/MainForm.cs`, `src/DownloadProgressForm.cs`, `src/Dialogs.cs`, `src/CustomControls.cs`, `src/DarkTheme.cs`, `src/IconFactory.cs`): Double-buffered WinForms dashboard with category rail (`All Downloads`, `Unfinished`, `Finished`, `Compressed`, `Programs`, `Video`, `Music`, `Documents`, `General`), live byte-segment visualizer, system tray integration (`--tray` startup support), dark/light theme switching, and the **Hex Core** (`Hyperfetch.ico`) UI-toned vector icon (`#191B22` -> `#0F1016` rounded hexagon, `#56A8F5` -> `#A367F7` border, stylized `H` monogram with V-bridge and pulse diamond).
-- **Local HTTP Bridge, Web Dashboard & Native Messaging Host** (`src/ExtensionBridge.cs`, `src_host/NativeHostProgram.cs`): Loopback HTTP API & dark/light web dashboard on port `10014` (`/api/ping`, `/api/status`, `/api/downloads`, `/api/action`) with Private Network Access CORS headers, paired with `HyperFetchHost.exe` (`com.hyperfetch.host`) stdio native messaging for Chromium browsers.
-- **Browser Extension v1.0.4** (`extension/`): Manifest V3 extension (`manifest.json`, `background.js`, `gofile_content.js`, `popup.html`, `popup.js`) supporting automatic download interception, request header/cookie forwarding, context menu capture, configurable extension/excluded-host filters, and HTTP-to-native-host fallback.
-- **Single-File Installer & Extension Registrar** (`src_setup/SetupProgram.cs`, `src_installer/ExtensionInstallerProgram.cs`): Compiles into a self-contained `HyperFetch_Setup.exe` embedding `HyperFetchPayload.zip`, supporting per-user installation under `%LOCALAPPDATA%\Programs\HyperFetch`, shortcuts (`Hyperfetch.lnk`), Windows startup registration (`--tray`), uninstaller registration, and silent CLI flags.
+- **Multi-Segment Download Engine, Queue Concurrency & `.hfpart` Safety** (`src/DownloadEngine.cs`, `src/Models.cs`): Splits range-capable transfers across parallel connections (default `8`), enforces `MaxConcurrentDownloads` queueing with per-item priority ordering, writes active transfers to `.hfpart` temporary files before atomic promotion upon completion/verification, and supports refreshing expired download links (manual dialog + automatic Gofile link refresh on resume) without losing progress. Includes global and per-item/per-host token-bucket speed limiting (`GlobalSpeedLimiter`, `PerItemSpeedLimiter`), `If-Range` / validator-checked resume, and adaptive connection backoff on HTTP `429`/`503`/`403`.
+- **Share Host Resolvers & Native HLS Streaming** (`src/Resolvers.cs`, `src/Gofile.cs`): `IShareResolver` plugin registry supporting Gofile (multi-file share picker, guest/custom tokens, dynamic `X-Website-Token`, HTML-vs-binary guard), Google Drive, Pixeldrain, MediaFire, GitHub Releases, and Hugging Face, alongside native `.m3u8` HLS multi-segment downloading (with AES-128 key support) and optional `yt-dlp` integration.
+- **Per-Host Rules, SOCKS5 Bridge & Scheduler** (`src/NetworkHelpers.cs`, `src/Automation.cs`): Wildcard per-host rules (custom connection cap, speed limit, `Authorization` header, proxy override), RFC 1928/1929 local HTTP-to-SOCKS5 tunnel bridge (`Socks5LocalBridge`), optional system proxy passthrough, network restore auto-resume (`NetworkWatcher`), and time-window transfer scheduler (including midnight wrap-around).
+- **SHA-256, PE Integrity & Post-Download Automation** (`src/Integrity.cs`, `src/Automation.cs`): Captures server `Digest` / `Content-MD5` headers or user-entered expected hashes, displays/copies SHA-256 checksums in the UI, validates PE executables (`FileIntegrity.ValidateCompletedBinary`), and optionally extracts archives (`.zip` with Zip-Slip path traversal blocking, `.7z`/`.rar` via external CLI), triggers Windows Defender CLI scans, or runs post-queue power actions (`ShutdownCountdownDialog`).
+- **High-DPI WinForms Desktop UI & Taskbar Progress** (`src/MainForm.cs`, `src/DownloadProgressForm.cs`, `src/Dialogs.cs`, `src/ExtraDialogs.cs`, `src/CustomControls.cs`, `src/Program.cs`): Per-Monitor V2 DPI awareness, 5-tab `OptionsDialog`, multi-select & column-sortable table (`Ctrl`/`Shift`/header checkbox/`Ctrl+A`), batch URL importer (`BatchAddDialog` supporting `[01-10]` / `[a-z]` patterns and `.ef2` lists), drag-and-drop & clipboard monitoring, Windows 7+ taskbar progress overlay (`TaskbarProgressHelper`), delete-with-files confirmation, dark/light themes, and GitHub release update checking (`AppUpdater`).
+- **Hardened Local HTTP API, SSE Events & Native Messaging Host** (`src/ExtensionBridge.cs`, `src_host/NativeHostProgram.cs`): Loopback HTTP server (`127.0.0.1:10014`) with Origin allowlist enforcement (`403` on disallowed origins), generated `X-Hyperfetch-Token` / query token authentication (`401` when unauthorized), live Server-Sent Events (`GET /api/events`), batch queueing (`POST /api/batch`), upgraded dark/light web dashboard, and `HyperFetchHost.exe` (`com.hyperfetch.host`) registration for Chromium browsers and Firefox (`HKCU\Software\Mozilla\NativeMessagingHosts\com.hyperfetch.host`).
+- **Browser Extension v1.1.0** (`extension/`): Manifest V3 extension (`manifest.json`, `background.js`, `bypass_content.js`, `gofile_content.js`, `popup.html`, `popup.js`) with Firefox `browser_specific_settings` Gecko support, `Alt+Click` temporary capture bypass, native host token synchronization, live queue mini-panel, media stream sniffer with tab badge counter, and page batch link grabber.
+- **Single-File Installer & Extension Registrar** (`src_setup/SetupProgram.cs`, `src_installer/ExtensionInstallerProgram.cs`): Compiles into a self-contained `HyperFetch_Setup.exe` embedding `HyperFetchPayload.zip`, supporting per-user installation under `%LOCALAPPDATA%\Programs\HyperFetch`, shortcuts (`Hyperfetch.lnk`), Windows startup registration (`--tray`), uninstaller registration (including Chromium & Mozilla native host cleanup), and silent CLI flags.
 
 ## Project Structure
 
@@ -20,8 +21,8 @@ Hyperfetch v1.2.6 is a Windows multi-segment HTTP/HTTPS download accelerator and
 ├── src_host/                         # Native Messaging Host (HyperFetchHost.exe)
 ├── src_installer/                    # Browser integration & payload packer utility
 ├── src_setup/                        # Single-file GUI/silent installer & uninstaller
-├── extension/                        # Manifest V3 Chrome/Edge/Brave extension (v1.0.4)
-└── tests/                            # Verification suite, benchmarks, and layout checker
+├── extension/                        # Manifest V3 Chrome/Edge/Brave/Firefox extension (v1.1.0)
+└── tests/                            # Verification suite (42 tests), benchmarks, and layout checker
 ```
 
 ## Building
@@ -67,12 +68,13 @@ Additional test/benchmark tools can be built with:
 - `--url <http_or_https_url>` or `/d <http_or_https_url>`: forwards a URL to the running instance or queues it on startup.
 
 ### Browser Extension Setup
-- Run `HyperFetch_Extension_Installer.exe` (or `--silent` / `/S`) to register `com.hyperfetch.host` in `HKCU\Software\{Google\Chrome,Microsoft\Edge,BraveSoftware\Brave-Browser,Chromium}\NativeMessagingHosts\com.hyperfetch.host`.
-- Load the unpacked `extension\` directory in `chrome://extensions` (Developer mode -> Load unpacked).
+- Run `HyperFetch_Extension_Installer.exe` (or `--silent` / `/S`) to register `com.hyperfetch.host` in Chromium browsers (`Google\Chrome`, `Microsoft\Edge`, `BraveSoftware\Brave-Browser`, `Chromium`) and Firefox (`HKCU\Software\Mozilla\NativeMessagingHosts\com.hyperfetch.host`).
+- Load the unpacked `extension\` directory in `chrome://extensions` (Developer mode -> Load unpacked) or Firefox (`about:debugging#/runtime/this-firefox` -> Load Temporary Add-on -> `extension\manifest.json`).
+- Hold `Alt` while clicking a download link in the browser to bypass Hyperfetch capture for that click.
 
 ## Testing & Benchmarking
 
-Run the 29-test verification suite (covers dynamic segmentation, pause/resume, native host stdio framing, web dashboard, speed throttling, WinForms UI behavior, protocol misbehavior matrix, PE & SHA-256 integrity, Gofile resolution, PNA CORS bridge, and startup-latency guards):
+Run the 42-test verification suite (covers dynamic segmentation, pause/resume, native host stdio framing, web dashboard, speed throttling, WinForms UI behavior, protocol misbehavior matrix, PE & SHA-256 integrity, Gofile resolution, PNA CORS/Origin/token/SSE bridge hardening, queue concurrency & priorities, `.hfpart` lifecycle, share resolvers & native HLS `.m3u8`, SOCKS5 bridge, scheduler, ZIP/Zip-Slip guards, and GC `WeakReference` + GDI/USER/SSE leak regression):
 
 ```bat
 tests\TestSuite.exe

@@ -38,7 +38,7 @@ if errorlevel 1 goto :fail
 if exist payload.zip del /q payload.zip
 
 echo [7/7] Compiling verification suite tests\TestSuite.exe ...
-"%CSC%" /nologo /target:exe /optimize+ /platform:anycpu %REFS% /out:tests\TestSuite.exe tests\TestSuite.cs src\DownloadEngine.cs src\Integrity.cs src\DownloadProgressForm.cs src\MainForm.cs src\Dialogs.cs %SHARED_UI_SRC%
+"%CSC%" /nologo /target:exe /optimize+ /platform:anycpu %REFS% /out:tests\TestSuite.exe tests\TestSuite.cs src\DownloadEngine.cs src\Integrity.cs src\DownloadProgressForm.cs src\MainForm.cs src\Dialogs.cs src\NetworkHelpers.cs src\Resolvers.cs src\Automation.cs src\ExtraDialogs.cs %SHARED_UI_SRC%
 if errorlevel 1 goto :fail
 
 if /i not "%~1"=="--keep-intermediate" (

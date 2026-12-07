@@ -82,6 +82,14 @@ namespace HyperFetch
                 Icon cached;
                 if (!_sharedSizedIconCache.TryGetValue(key, out cached))
                 {
+                    if (_sharedSizedIconCache.Count >= 32)
+                    {
+                        foreach (Icon old in _sharedSizedIconCache.Values)
+                        {
+                            try { if (old != null) old.Dispose(); } catch { }
+                        }
+                        _sharedSizedIconCache.Clear();
+                    }
                     cached = CreateSizedAppIcon(cleanSize, activeDownload);
                     _sharedSizedIconCache[key] = cached;
                 }
@@ -431,6 +439,14 @@ namespace HyperFetch
             {
                 if (!_vectorIconCache.TryGetValue(key, out cached))
                 {
+                    if (_vectorIconCache.Count >= 256)
+                    {
+                        foreach (Bitmap old in _vectorIconCache.Values)
+                        {
+                            try { if (old != null) old.Dispose(); } catch { }
+                        }
+                        _vectorIconCache.Clear();
+                    }
                     using (Bitmap hiRes = RenderVectorIconMaster64(icon, color))
                     {
                         cached = StepDownsample(hiRes, w, h);
@@ -901,6 +917,56 @@ namespace HyperFetch
                                 new PointF(49f, 13f),
                                 new PointF(49f, 42f),
                                 new PointF(41f, 42f)
+                            });
+                            break;
+                        }
+                        case "batch":
+                        {
+                            g.DrawLine(pen, 14f, 18f, 36f, 18f);
+                            g.DrawLine(pen, 14f, 32f, 36f, 32f);
+                            g.DrawLine(pen, 14f, 46f, 36f, 46f);
+                            g.DrawLine(pen, 46f, 20f, 46f, 44f);
+                            g.DrawLine(pen, 38f, 32f, 54f, 32f);
+                            break;
+                        }
+                        case "shield":
+                        {
+                            g.DrawPolygon(pen, new PointF[]
+                            {
+                                new PointF(32f, 10f),
+                                new PointF(50f, 18f),
+                                new PointF(48f, 36f),
+                                new PointF(32f, 54f),
+                                new PointF(16f, 36f),
+                                new PointF(14f, 18f)
+                            });
+                            g.DrawLines(pen, new PointF[]
+                            {
+                                new PointF(23f, 32f),
+                                new PointF(30f, 39f),
+                                new PointF(42f, 25f)
+                            });
+                            break;
+                        }
+                        case "refresh-link":
+                        {
+                            g.DrawArc(pen, 13f, 13f, 38f, 38f, 25f, 290f);
+                            g.DrawLines(pen, new PointF[]
+                            {
+                                new PointF(44f, 14f),
+                                new PointF(50f, 23f),
+                                new PointF(40f, 25f)
+                            });
+                            break;
+                        }
+                        case "update":
+                        {
+                            g.DrawLine(pen, 32f, 48f, 32f, 16f);
+                            g.DrawLines(pen, new PointF[]
+                            {
+                                new PointF(20f, 28f),
+                                new PointF(32f, 16f),
+                                new PointF(44f, 28f)
                             });
                             break;
                         }

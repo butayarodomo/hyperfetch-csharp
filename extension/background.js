@@ -70,10 +70,124 @@ const CAPTURED_HEADER_NAMES = new Set([
 
 const requestHeaderCache = new Map();
 const capturedDownloadIds = new Set();
+const bypassUrls = new Map();
+const tabMediaMap = new Map();
+const MAX_BYPASS_URLS = 32;
+const BYPASS_TTL_MS = 10000;
+const MAX_MEDIA_PER_TAB = 50;
+const MAX_MEDIA_TABS = 60;
+let cachedAuthToken = "";
 let lastHeaderCleanupAt = 0;
 let lastSyncAttemptAt = 0;
 let lastSyncError = null;
 let inFlightSyncPromise = null;
+
+function rememberBypassUrl(url) {
+  if (!url) return;
+  const now = Date.now();
+  for (const [k, ts] of bypassUrls.entries()) {
+    if (now - ts > BYPASS_TTL_MS) bypassUrls.delete(k);
+  }
+  bypassUrls.set(url, now);
+  while (bypassUrls.size > MAX_BYPASS_URLS) {
+    const oldest = bypassUrls.keys().next().value;
+    bypassUrls.delete(oldest);
+  }
+}
+
+function isBypassedUrl(url, altUrl) {
+  const now = Date.now();
+  for (const cand of [url, altUrl]) {
+    if (!cand) continue;
+    const ts = bypassUrls.get(cand);
+    if (ts && now - ts <= BYPASS_TTL_MS) {
+      bypassUrls.delete(cand);
+      return true;
+    }
+  }
+  return false;
+}
+
+function updateTabBadge(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  try {
+    const list = tabMediaMap.get(tabId);
+    const count = list ? list.length : 0;
+    chrome.action.setBadgeText({ tabId, text: count > 0 ? String(count) : "" }, () => {
+      void chrome.runtime.lastError;
+    });
+    if (count > 0) {
+      chrome.action.setBadgeBackgroundColor({ tabId, color: "#7c72f6" }, () => {
+        void chrome.runtime.lastError;
+      });
+    }
+  } catch {}
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMediaMap.delete(tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo && changeInfo.url) {
+    tabMediaMap.delete(tabId);
+    updateTabBadge(tabId);
+  }
+});
+
+const MEDIA_MIME_PREFIXES = ["video/", "audio/"];
+const MEDIA_MIME_EXACT = new Set([
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "application/dash+xml"
+]);
+
+chrome.webRequest.onResponseStarted.addListener(
+  (details) => {
+    if (!details || details.tabId < 0 || !details.url) return;
+    const url = details.url;
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return;
+    if (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) return;
+
+    let mime = "";
+    let size = 0;
+    if (Array.isArray(details.responseHeaders)) {
+      for (const h of details.responseHeaders) {
+        if (!h.name) continue;
+        const n = h.name.toLowerCase();
+        if (n === "content-type" && h.value) mime = h.value.split(";")[0].trim().toLowerCase();
+        else if (n === "content-length" && h.value) size = Number(h.value) || 0;
+      }
+    }
+
+    const cleanPath = url.split("?")[0].split("#")[0].toLowerCase();
+    const isPlaylist = cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".mpd");
+    const isMediaMime = MEDIA_MIME_EXACT.has(mime) || MEDIA_MIME_PREFIXES.some((p) => mime.startsWith(p));
+    if (!isPlaylist && !isMediaMime) return;
+    if (!isPlaylist && size > 0 && size < 128 * 1024) return;
+
+    let list = tabMediaMap.get(details.tabId);
+    if (!list) {
+      while (tabMediaMap.size >= MAX_MEDIA_TABS) {
+        const oldestTab = tabMediaMap.keys().next().value;
+        tabMediaMap.delete(oldestTab);
+      }
+      list = [];
+      tabMediaMap.set(details.tabId, list);
+    }
+    if (list.some((item) => item.url === url)) return;
+    if (list.length >= MAX_MEDIA_PER_TAB) list.shift();
+    list.push({
+      url,
+      mime: mime || (isPlaylist ? "application/x-mpegurl" : "video/mp4"),
+      size,
+      ts: Date.now()
+    });
+    updateTabBadge(details.tabId);
+  },
+  { urls: ["<all_urls>"] },
+  ["responseHeaders"]
+);
 
 function rememberCapturedDownloadId(id) {
   if (capturedDownloadIds.has(id)) {
@@ -164,11 +278,53 @@ function getSettings() {
         extensions: DEFAULT_EXTENSIONS,
         excludedHosts: DEFAULT_EXCLUDED_HOSTS,
         serverUrl: LOCAL_HTTP_ENDPOINT,
+        authToken: "",
         lastRemoteExtensionsRaw: "",
         lastRemoteExcludedHostsRaw: ""
       },
-      (items) => resolve(items)
+      (items) => {
+        if (items && items.authToken) cachedAuthToken = items.authToken;
+        resolve(items);
+      }
     );
+  });
+}
+
+function buildAuthHeaders(extra, token) {
+  const h = Object.assign({}, extra || {});
+  const t = token || cachedAuthToken;
+  if (t) h["X-Hyperfetch-Token"] = t;
+  return h;
+}
+
+async function refreshTokenFromNativeHost() {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, { type: "ping" }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) {
+          resolve(null);
+          return;
+        }
+        const updates = {};
+        if (resp.token) {
+          cachedAuthToken = String(resp.token);
+          updates.authToken = cachedAuthToken;
+        }
+        if (resp.port && Number(resp.port) > 0) {
+          updates.serverUrl = "http://127.0.0.1:" + Number(resp.port);
+        }
+        if (Object.keys(updates).length > 0) {
+          chrome.storage.local.set(updates, () => {
+            void chrome.runtime.lastError;
+            resolve(updates);
+          });
+        } else {
+          resolve(null);
+        }
+      });
+    } catch {
+      resolve(null);
+    }
   });
 }
 
@@ -189,8 +345,12 @@ async function syncServerSettings(force = false) {
     try {
       const resp = await fetch(`${serverUrl}/api/status`, {
         cache: "no-store",
+        headers: buildAuthHeaders({}, settings.authToken),
         signal: ctrl.signal
       });
+      if (resp.status === 401) {
+        await refreshTokenFromNativeHost();
+      }
       if (!resp.ok) {
         lastSyncError = `HTTP ${resp.status}`;
         return null;
@@ -508,14 +668,14 @@ function sendViaNativeHost(payload) {
   });
 }
 
-async function sendViaLocalHttp(payload, serverUrl) {
+async function sendViaLocalHttp(payload, serverUrl, authToken) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 2000);
   try {
     const resp = await fetch(`${serverUrl}/api/downloads`, {
       method: "POST",
       cache: "no-store",
-      headers: { "Content-Type": "application/json" },
+      headers: buildAuthHeaders({ "Content-Type": "application/json" }, authToken),
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
@@ -531,13 +691,50 @@ async function sendViaLocalHttp(payload, serverUrl) {
 
 async function dispatchToHyperFetch(payload) {
   const settings = await getSettings();
-  const httpOk = await sendViaLocalHttp(payload, settings.serverUrl || LOCAL_HTTP_ENDPOINT);
+  const httpOk = await sendViaLocalHttp(payload, settings.serverUrl || LOCAL_HTTP_ENDPOINT, settings.authToken);
   if (httpOk) return { ok: true, transport: "http" };
 
   const nativeOk = await sendViaNativeHost(payload);
-  if (nativeOk) return { ok: true, transport: "native" };
+  if (nativeOk) {
+    void refreshTokenFromNativeHost();
+    return { ok: true, transport: "native" };
+  }
 
   return { ok: false, transport: "none", error: "Hyperfetch daemon unreachable. Start Hyperfetch and retry." };
+}
+
+async function dispatchBatchToHyperFetch(batchPayload) {
+  const settings = await getSettings();
+  const serverUrl = settings.serverUrl || LOCAL_HTTP_ENDPOINT;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3000);
+  try {
+    const resp = await fetch(`${serverUrl}/api/batch`, {
+      method: "POST",
+      cache: "no-store",
+      headers: buildAuthHeaders({ "Content-Type": "application/json" }, settings.authToken),
+      body: JSON.stringify(batchPayload),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const d = await resp.json();
+      if (d && d.ok) return { ok: true, transport: "http", queued: d.queued || 0 };
+    }
+  } catch {
+    clearTimeout(timer);
+  }
+
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, { type: "batch", ...batchPayload }, (resp) => {
+        if (chrome.runtime.lastError || !resp || !resp.ok) resolve({ ok: false, error: "Daemon unreachable" });
+        else resolve({ ok: true, transport: "native" });
+      });
+    } catch {
+      resolve({ ok: false, error: "Daemon unreachable" });
+    }
+  });
 }
 
 async function buildCapturePayload(url, fileName, referrer, fileSize, altUrl) {
@@ -610,6 +807,11 @@ chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
         return;
       }
 
+      if (isBypassedUrl(primaryUrl, altUrl)) {
+        safeSuggest();
+        return;
+      }
+
       if (isExcludedUrl(primaryUrl, settings.excludedHosts)) {
         safeSuggest();
         return;
@@ -670,6 +872,11 @@ function setupContextMenus() {
       title: "Send page URL to Hyperfetch",
       contexts: ["page"]
     }, () => { void chrome.runtime.lastError; });
+    chrome.contextMenus.create({
+      id: "hyperfetch_batch_links",
+      title: "Download all links on page with Hyperfetch",
+      contexts: ["page"]
+    }, () => { void chrome.runtime.lastError; });
   });
 }
 
@@ -710,6 +917,36 @@ async function handleGofileShareDispatch(targetUrl, tabId, tabUrl, referer) {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
+    if (info.menuItemId === "hyperfetch_batch_links" && tab && typeof tab.id === "number") {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => Array.from(document.querySelectorAll("a[href]"))
+          .map((a) => a.href)
+          .filter((u) => /^https?:\/\//i.test(u))
+      });
+      const links = results && results[0] && Array.isArray(results[0].result) ? results[0].result : [];
+      const settings = await getSettings();
+      const allowed = settings.extensions || DEFAULT_EXTENSIONS;
+      const filtered = [];
+      const seen = new Set();
+      for (const u of links) {
+        if (seen.has(u)) continue;
+        const ext = extractExtension(u);
+        if (ext && isAllowedExtension(ext, allowed)) {
+          seen.add(u);
+          filtered.push(u);
+        }
+      }
+      if (filtered.length > 0) {
+        await dispatchBatchToHyperFetch({
+          urls: filtered.slice(0, 200),
+          referer: tab.url || "",
+          userAgent: navigator.userAgent
+        });
+      }
+      return;
+    }
+
     const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl || (tab && tab.url) || "";
     if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) return;
 
@@ -766,6 +1003,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               } else if (!resp || !resp.ok) {
                 finish(false, resp && resp.error ? String(resp.error) : "native invalid response");
               } else {
+                if (resp.token) {
+                  cachedAuthToken = String(resp.token);
+                  chrome.storage.local.set({ authToken: cachedAuthToken }, () => { void chrome.runtime.lastError; });
+                }
                 finish(true, null);
               }
             });
@@ -800,6 +1041,83 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           httpError: err && err.message ? err.message : String(err || "checkStatus error"),
           nativeError: null
         });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.action === "bypassNext" && msg.url) {
+    rememberBypassUrl(msg.url);
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.action === "getTabMedia") {
+    const items = typeof msg.tabId === "number" ? (tabMediaMap.get(msg.tabId) || []) : [];
+    sendResponse({ ok: true, items });
+    return false;
+  }
+
+  if (msg.action === "scanPageLinks" && typeof msg.tabId === "number") {
+    (async () => {
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: msg.tabId },
+          func: () => {
+            const seen = new Set();
+            const out = [];
+            for (const a of document.querySelectorAll("a[href]")) {
+              const u = a.href;
+              if (!u || !/^https?:\/\//i.test(u) || seen.has(u)) continue;
+              seen.add(u);
+              out.push({ url: u, text: (a.textContent || "").trim().slice(0, 60) });
+              if (out.length >= 300) break;
+            }
+            return out;
+          }
+        });
+        sendResponse({ ok: true, links: results && results[0] && results[0].result ? results[0].result : [] });
+      } catch (e) {
+        sendResponse({ ok: false, links: [], error: e && e.message ? e.message : "Cannot scan page" });
+      }
+    })();
+    return true;
+  }
+
+  if (msg.action === "batchDownload" && Array.isArray(msg.urls)) {
+    (async () => {
+      const res = await dispatchBatchToHyperFetch({
+        urls: msg.urls,
+        referer: msg.referer || "",
+        userAgent: navigator.userAgent
+      });
+      sendResponse(res);
+    })();
+    return true;
+  }
+
+  if (msg.action === "getLiveDownloads") {
+    (async () => {
+      const data = await syncServerSettings(true);
+      sendResponse({ ok: Boolean(data), downloads: data && Array.isArray(data.downloads) ? data.downloads : [] });
+    })();
+    return true;
+  }
+
+  if (msg.action === "remoteAction" && msg.id && msg.act) {
+    (async () => {
+      try {
+        const settings = await getSettings();
+        const serverUrl = settings.serverUrl || LOCAL_HTTP_ENDPOINT;
+        const resp = await fetch(`${serverUrl}/api/action`, {
+          method: "POST",
+          cache: "no-store",
+          headers: buildAuthHeaders({ "Content-Type": "application/json" }, settings.authToken),
+          body: JSON.stringify({ id: msg.id, action: msg.act })
+        });
+        sendResponse({ ok: resp.ok });
+      } catch {
+        sendResponse({ ok: false });
       }
     })();
     return true;

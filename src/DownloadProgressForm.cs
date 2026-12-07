@@ -40,7 +40,6 @@ namespace HyperFetch
         private BufferedListView _lvSegments;
         private RoundedCardPanel _segmentsCard;
         private RoundedButton _btnTabInfo;
-        private RoundedButton _btnTabPartInfo;
         private RoundedButton _btnPartInfoToggle;
         private RoundedButton _btnPauseResume;
         private RoundedButton _btnOpenFolder;
@@ -59,6 +58,8 @@ namespace HyperFetch
         private Label _lblCompSavePath;
         private Label _lblCompDuration;
         private Label _lblCompSpeed;
+        private Label _lblCompSha;
+        private RoundedButton _btnCompCopySha;
         private Label _lblCompNotice;
         private RoundedButton _btnCompOpenFile;
         private RoundedButton _btnCompOpenFolder;
@@ -72,6 +73,7 @@ namespace HyperFetch
         private string _lastTipFileName;
         private string _lastTipSavePath;
         private string _lastTipSize;
+        private string _lastTipSha;
 
         public bool IsCompletedView { get { return _isCompletedMode; } }
 
@@ -223,8 +225,8 @@ namespace HyperFetch
         private void InitializeLayout()
         {
             this.Text = FormatProgressTitle();
-            this.Size = new Size(680, 540);
-            this.MinimumSize = new Size(620, 500);
+            this.Size = new Size(680, 542);
+            this.MinimumSize = new Size(620, 498);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.Font = DarkTheme.Ui(9F, FontStyle.Regular);
             this.Padding = new Padding(14);
@@ -271,19 +273,6 @@ namespace HyperFetch
             _btnTabInfo.BaseColor = DarkTheme.BgSurface;
             _btnTabInfo.ForeColor = DarkTheme.TextPrimary;
             tabHeader.Controls.Add(_btnTabInfo);
-
-            _btnTabPartInfo = new RoundedButton();
-            _btnTabPartInfo.Text = "Part Info";
-            _btnTabPartInfo.IconName = "settings";
-            _btnTabPartInfo.Font = DarkTheme.Ui(9F, FontStyle.Regular);
-            _btnTabPartInfo.Location = new Point(100, 4);
-            _btnTabPartInfo.Size = new Size(106, 30);
-            _btnTabPartInfo.CornerRadius = 7;
-            _btnTabPartInfo.Variant = ButtonVariant.Ghost;
-            _btnTabPartInfo.BaseColor = Color.Transparent;
-            _btnTabPartInfo.ForeColor = DarkTheme.TextMuted;
-            _btnTabPartInfo.Click += (s, e) => TogglePartInfoSection();
-            tabHeader.Controls.Add(_btnTabPartInfo);
 
             _lblHeroPercent = new BufferedLabel();
             _lblHeroPercent.Text = "0.0%";
@@ -550,14 +539,6 @@ namespace HyperFetch
             _partInfoExpanded = !_partInfoExpanded;
             _segmentsCard.Visible = _partInfoExpanded;
             _btnPartInfoToggle.Text = _partInfoExpanded ? "^  Part Info" : "v  Part Info";
-            if (_btnTabInfo != null && _btnTabPartInfo != null)
-            {
-                _btnTabPartInfo.BaseColor = _partInfoExpanded ? DarkTheme.BgSurface : Color.Transparent;
-                _btnTabPartInfo.ForeColor = _partInfoExpanded ? DarkTheme.TextPrimary : DarkTheme.TextMuted;
-                _btnTabPartInfo.Invalidate();
-                _btnTabInfo.BaseColor = DarkTheme.BgSurface;
-                _btnTabInfo.Invalidate();
-            }
         }
 
         private void InitializeCompletedLayout()
@@ -568,7 +549,7 @@ namespace HyperFetch
             _pnlCompleted.Visible = false;
 
             RoundedCardPanel card = new RoundedCardPanel();
-            card.Size = new Size(572, 257);
+            card.Size = new Size(572, 286);
             card.Dock = DockStyle.Fill;
             card.CornerRadius = 12;
             card.FillColor = DarkTheme.BgSurface;
@@ -632,7 +613,7 @@ namespace HyperFetch
 
             RoundedCardPanel metricsCard = new RoundedCardPanel();
             metricsCard.Location = new Point(18, 72);
-            metricsCard.Size = new Size(card.Width - 36, 112);
+            metricsCard.Size = new Size(card.Width - 36, 134);
             metricsCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             metricsCard.CornerRadius = 10;
             metricsCard.FillColor = DarkTheme.BgCanvas;
@@ -684,6 +665,33 @@ namespace HyperFetch
             metricsCard.Controls.Add(lblKPath);
             metricsCard.Controls.Add(_lblCompSavePath);
 
+            Label lblKSha = MakeCompKeyLabel(14, 106, 82, "SHA-256");
+            lblKSha.BackColor = DarkTheme.BgCanvas;
+            _lblCompSha = MakeCompValLabel(98, 106, 338, FormatShortSha(_item.Sha256));
+            _lblCompSha.Font = DarkTheme.Mono(8.25F, FontStyle.Regular);
+            _lblCompSha.AutoEllipsis = true;
+            _lblCompSha.BackColor = DarkTheme.BgCanvas;
+            metricsCard.Controls.Add(lblKSha);
+            metricsCard.Controls.Add(_lblCompSha);
+
+            _btnCompCopySha = DarkTheme.CreateRoundedActionButton("Copy", 448, 104, 72, 24, DarkTheme.BgElevated, DarkTheme.Ui(8F, FontStyle.Bold));
+            _btnCompCopySha.CornerRadius = 8;
+            _btnCompCopySha.ShowBorder = true;
+            _btnCompCopySha.Enabled = !string.IsNullOrEmpty(_item.Sha256);
+            _btnCompCopySha.Click += (s, e) =>
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(_item.Sha256))
+                    {
+                        Clipboard.SetText(_item.Sha256);
+                        DarkTheme.SetControlText(_btnCompCopySha, "Copied");
+                    }
+                }
+                catch { }
+            };
+            metricsCard.Controls.Add(_btnCompCopySha);
+
             Action layoutMetrics = () =>
             {
                 int mcw = Math.Max(360, metricsCard.ClientSize.Width);
@@ -701,12 +709,14 @@ namespace HyperFetch
                 _lblCompLatency.SetBounds(col2ValX, 34, col2W, 20);
                 _lblCompServer.SetBounds(98, 58, fullValW, 20);
                 _lblCompSavePath.SetBounds(98, 82, fullValW, 20);
+                _btnCompCopySha.SetBounds(mcw - 86, 104, 72, 24);
+                _lblCompSha.SetBounds(98, 106, Math.Max(60, mcw - 86 - 8 - 98), 20);
             };
             metricsCard.Layout += (s, e) => layoutMetrics();
             layoutMetrics();
 
             _lblCompNotice = new BufferedLabel();
-            _lblCompNotice.Location = new Point(18, 188);
+            _lblCompNotice.Location = new Point(18, 210);
             _lblCompNotice.Size = new Size(card.Width - 36, 18);
             _lblCompNotice.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _lblCompNotice.Font = DarkTheme.Ui(8.5F, FontStyle.Italic);
@@ -719,7 +729,7 @@ namespace HyperFetch
             _btnCompOpenFile = DarkTheme.CreateRoundedActionButton(
                 "Open file",
                 18,
-                210,
+                232,
                 116,
                 34,
                 DarkTheme.AccentPrimary,
@@ -731,7 +741,7 @@ namespace HyperFetch
             _btnCompOpenFolder = DarkTheme.CreateRoundedActionButton(
                 "Open folder",
                 142,
-                210,
+                232,
                 122,
                 34,
                 DarkTheme.BgElevated,
@@ -744,7 +754,7 @@ namespace HyperFetch
             _btnCompClose = DarkTheme.CreateRoundedActionButton(
                 "Close",
                 272,
-                210,
+                232,
                 88,
                 34,
                 DarkTheme.BgElevated,
@@ -757,7 +767,7 @@ namespace HyperFetch
             _btnCompDetails = DarkTheme.CreateRoundedActionButton(
                 "Details >>",
                 card.Width - 114,
-                210,
+                232,
                 96,
                 34,
                 DarkTheme.BgElevated,
@@ -899,9 +909,9 @@ namespace HyperFetch
             _pnlCompleted.BringToFront();
 
             this.Text = "Download Completed - " + _item.FileName;
-            this.MinimumSize = new Size(560, 316);
-            this.MaximumSize = new Size(860, 390);
-            ApplyModeBounds(616, 324, centerBeforeResize);
+            this.MinimumSize = new Size(560, 340);
+            this.MaximumSize = new Size(860, 410);
+            ApplyModeBounds(616, 350, centerBeforeResize);
 
             UpdateCompletedStats();
             DarkTheme.ApplyThemeToControlTree(_pnlCompleted);
@@ -925,9 +935,9 @@ namespace HyperFetch
             _pnlInProgress.Visible = true;
             _pnlInProgress.BringToFront();
 
-            this.MinimumSize = new Size(620, 500);
+            this.MinimumSize = new Size(620, 498);
             this.MaximumSize = Size.Empty;
-            ApplyModeBounds(680, 540, centerBeforeResize);
+            ApplyModeBounds(680, 542, centerBeforeResize);
 
             this.Text = FormatProgressTitle();
             if (_uiTimer != null) _uiTimer.Interval = 250;
@@ -1043,6 +1053,13 @@ namespace HyperFetch
             return exists;
         }
 
+        private static string FormatShortSha(string sha)
+        {
+            if (string.IsNullOrEmpty(sha)) return "Computing...";
+            if (sha.Length <= 38) return sha;
+            return sha.Substring(0, 18) + "..." + sha.Substring(sha.Length - 16);
+        }
+
         private void SetToolTipIfChanged(Control ctrl, string text, ref string cached)
         {
             if (_tip == null || ctrl == null) return;
@@ -1083,13 +1100,25 @@ namespace HyperFetch
             if (_lblCompLatency != null && _lblCompLatency.ForeColor != compLatCol)
                 _lblCompLatency.ForeColor = compLatCol;
             DarkTheme.SetControlText(_lblCompSavePath, _item.SavePath ?? "-");
+            if (_lblCompSha != null)
+            {
+                DarkTheme.SetControlText(_lblCompSha, FormatShortSha(_item.Sha256));
+            }
+            if (_btnCompCopySha != null)
+            {
+                bool hasSha = !string.IsNullOrEmpty(_item.Sha256);
+                if (_btnCompCopySha.Enabled != hasSha) _btnCompCopySha.Enabled = hasSha;
+            }
 
             if (_tip != null)
             {
                 SetToolTipIfChanged(_lblCompFileName, _item.FileName + "\r\nURL: " + _item.Url, ref _lastTipFileName);
                 SetToolTipIfChanged(_lblCompSavePath, _item.SavePath, ref _lastTipSavePath);
                 if (!string.IsNullOrEmpty(_item.Sha256))
+                {
                     SetToolTipIfChanged(_lblCompSize, "SHA-256: " + _item.Sha256, ref _lastTipSize);
+                    SetToolTipIfChanged(_lblCompSha, "SHA-256: " + _item.Sha256, ref _lastTipSha);
+                }
             }
 
             if (_item.ActiveSeconds > 0.5)

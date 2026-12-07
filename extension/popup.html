@@ -18,9 +18,9 @@
     }
     * { box-sizing: border-box; }
     body {
-      width: 360px;
+      width: 380px;
       margin: 0;
-      padding: 14px;
+      padding: 12px;
       background: var(--bg-canvas);
       color: var(--text-main);
       font-family: "Segoe UI", system-ui, sans-serif;
@@ -30,25 +30,14 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 14px;
+      padding: 9px 12px;
       background: var(--bg-surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      margin-bottom: 12px;
+      border-radius: 12px;
+      margin-bottom: 10px;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      font-weight: 700;
-      font-size: 14px;
-    }
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--text-muted);
-    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); }
     .dot.online { background: var(--success); }
     .dot.offline { background: #ef4444; }
     #statusText {
@@ -59,6 +48,25 @@
       border-radius: 999px;
       padding: 3px 9px;
     }
+    .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+    .tab-btn {
+      flex: 1;
+      background: var(--bg-surface);
+      color: var(--text-sec);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 4px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--bg-elevated);
+      color: var(--text-main);
+      border-color: var(--accent);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
     label.field { display: block; color: var(--text-sec); margin-bottom: 6px; font-size: 11.5px; font-weight: 600; }
     input[type="text"], textarea {
       width: 100%;
@@ -66,37 +74,32 @@
       border: 1px solid var(--border);
       color: var(--text-main);
       border-radius: 10px;
-      padding: 9px 11px;
+      padding: 8px 10px;
       font-size: 12px;
-      margin-bottom: 10px;
+      margin-bottom: 8px;
       font-family: inherit;
     }
-    input[type="text"]:focus-visible, textarea:focus-visible {
-      outline: 2px solid var(--accent-sky);
-      outline-offset: 1px;
-      border-color: var(--accent-sky);
-    }
-    button {
+    button.action {
       width: 100%;
       background: linear-gradient(90deg, rgba(86, 168, 245, 0.35), rgba(163, 103, 247, 0.35));
       color: var(--text-main);
       border: 1px solid #8a78f6;
-      border-radius: 18px;
-      padding: 9px 12px;
+      border-radius: 16px;
+      padding: 8px 12px;
       font-weight: 600;
       font-size: 12px;
       cursor: pointer;
-      margin-bottom: 2px;
-    }
-    button:hover { filter: brightness(1.08); }
-    button:focus-visible {
-      outline: 2px solid var(--accent-sky);
-      outline-offset: 2px;
     }
     button.ghost {
+      width: 100%;
       background: var(--bg-elevated);
       color: var(--text-sec);
       border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 8px 12px;
+      font-weight: 600;
+      font-size: 12px;
+      cursor: pointer;
     }
     .row {
       display: flex;
@@ -104,16 +107,38 @@
       justify-content: space-between;
       background: var(--bg-surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 11px 14px;
-      margin-bottom: 12px;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
     }
     .section {
       background: var(--bg-surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 12px 14px;
-      margin-bottom: 12px;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .list-box { max-height: 190px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 11px;
+    }
+    .list-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mini-btn {
+      background: var(--bg-elevated);
+      color: var(--text-main);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 10.5px;
+      cursor: pointer;
     }
     #msg { color: var(--text-muted); font-size: 11px; min-height: 16px; padding: 0 4px; }
   </style>
@@ -128,27 +153,59 @@
     <span id="statusText">checking</span>
   </header>
 
-  <label class="row" for="chkEnabled" style="cursor:pointer">
-    <span>Capture browser downloads</span>
-    <input type="checkbox" id="chkEnabled" checked>
-  </label>
-
-  <div class="section">
-    <label class="field">Send a URL straight to the accelerator</label>
-    <input type="text" id="txtUrl" placeholder="https://example.com/file.zip">
-    <button id="btnSend">Download with Hyperfetch</button>
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="quick">Quick & Live</button>
+    <button class="tab-btn" data-tab="media" id="tabMediaBtn">Media (0)</button>
+    <button class="tab-btn" data-tab="links">Links</button>
+    <button class="tab-btn" data-tab="filters">Filters</button>
   </div>
 
-  <div class="section">
-    <label class="field">Intercepted file types</label>
-    <textarea id="txtExts" rows="2"></textarea>
-    <button class="ghost" id="btnSaveExts">Save file types</button>
+  <div class="tab-panel active" id="panel-quick">
+    <label class="row" for="chkEnabled" style="cursor:pointer">
+      <span>Capture downloads (hold Alt to bypass)</span>
+      <input type="checkbox" id="chkEnabled" checked>
+    </label>
+    <div class="section">
+      <label class="field">Send a URL straight to Hyperfetch</label>
+      <input type="text" id="txtUrl" placeholder="https://example.com/file.zip">
+      <button class="action" id="btnSend">Download with Hyperfetch</button>
+    </div>
+    <div class="section">
+      <label class="field">Active & Recent Transfers</label>
+      <div class="list-box" id="liveList"><div style="color:var(--text-muted);font-size:11px">No active items</div></div>
+    </div>
   </div>
 
-  <div class="section">
-    <label class="field">Excluded domains (bypass capture)</label>
-    <textarea id="txtExcluded" rows="2" placeholder="web.telegram.org web.whatsapp.com"></textarea>
-    <button class="ghost" id="btnSaveExcluded">Save excluded domains</button>
+  <div class="tab-panel" id="panel-media">
+    <div class="section">
+      <label class="field">Sniffed Media & Streams (Current Tab)</label>
+      <div class="list-box" id="mediaList"><div style="color:var(--text-muted);font-size:11px">No media streams detected yet on this tab.</div></div>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="panel-links">
+    <div class="section">
+      <label class="field">Batch Link Grabber</label>
+      <input type="text" id="txtLinkFilter" placeholder="Filter substring (e.g. .zip, .rar, .mp4)">
+      <div class="list-box" id="linkList"><div style="color:var(--text-muted);font-size:11px">Click Scan Page to list links.</div></div>
+      <div style="display:flex;gap:8px">
+        <button class="ghost" id="btnScanLinks">Scan Page</button>
+        <button class="action" id="btnSendBatch">Queue Selected</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="tab-panel" id="panel-filters">
+    <div class="section">
+      <label class="field">Intercepted file types</label>
+      <textarea id="txtExts" rows="2"></textarea>
+      <button class="ghost" id="btnSaveExts">Save file types</button>
+    </div>
+    <div class="section">
+      <label class="field">Excluded domains (bypass capture)</label>
+      <textarea id="txtExcluded" rows="2" placeholder="web.telegram.org web.whatsapp.com"></textarea>
+      <button class="ghost" id="btnSaveExcluded">Save excluded domains</button>
+    </div>
   </div>
 
   <div id="msg"></div>

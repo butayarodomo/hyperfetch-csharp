@@ -336,7 +336,8 @@ namespace HyperFetchSetup
                 @"Software\Google\Chrome\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName,
                 @"Software\Microsoft\Edge\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName,
                 @"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName,
-                @"Software\Chromium\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName
+                @"Software\Chromium\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName,
+                @"Software\Mozilla\NativeMessagingHosts\" + ExtensionRegistrar.NativeHostName
             };
             foreach (string rp in browserReg)
             {
