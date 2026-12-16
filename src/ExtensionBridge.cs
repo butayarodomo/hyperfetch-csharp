@@ -73,13 +73,14 @@ namespace HyperFetch
         }
 
         private static readonly byte[] OptionsBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true}");
-        private static readonly byte[] PingBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"app\":\"Hyperfetch\",\"ping\":true}");
+        private static readonly byte[] PingBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"app\":\"Hyperfetch\",\"version\":\"" + AppConstants.Version + "\",\"ping\":true}");
         private static readonly byte[] CapturedBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"status\":\"captured\"}");
         private static readonly byte[] MissingUrlBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Missing url\"}");
         private static readonly byte[] ExcludedHostBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Excluded host (in-browser service worker/SPA)\"}");
         private static readonly byte[] InvalidJsonBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Invalid JSON\"}");
         private static readonly byte[] NotFoundBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Not found\"}");
         private static readonly byte[] ForbiddenOriginBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Origin not allowed\"}");
+        private static readonly byte[] ForbiddenHostBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Host header not allowed\"}");
         private static readonly byte[] UnauthorizedBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Unauthorized\"}");
         private static readonly byte[] BusyBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false,\"error\":\"Too many event streams\"}");
         private static readonly byte[] BadActionBodyBytes = Encoding.UTF8.GetBytes("{\"ok\":false}");
@@ -91,10 +92,13 @@ namespace HyperFetch
         private readonly Action<string, string> _onAction;
         private readonly string _authToken;
         private readonly Action<BatchCapturePayload> _onBatchCapture;
+        private readonly Func<string> _getExcludedHosts;
+        private readonly string _computedLocalExtId;
         private readonly byte[] _dashboardHtmlBytes;
         private readonly object _sseLock = new object();
         private readonly List<SseClient> _sseClients = new List<SseClient>();
         private long _lastSseBroadcastMs;
+        private int _asyncBroadcastInFlight;
         private readonly System.Diagnostics.Stopwatch _sseClock = System.Diagnostics.Stopwatch.StartNew();
         private TcpListener _listener;
         private volatile bool _running;
@@ -110,7 +114,8 @@ namespace HyperFetch
             Func<object> getStatusPayload,
             Action<string, string> onAction = null,
             string authToken = null,
-            Action<BatchCapturePayload> onBatchCapture = null)
+            Action<BatchCapturePayload> onBatchCapture = null,
+            Func<string> getExcludedHosts = null)
         {
             _port = port;
             _onCapture = onCapture;
@@ -118,6 +123,16 @@ namespace HyperFetch
             _onAction = onAction;
             _authToken = string.IsNullOrWhiteSpace(authToken) ? null : authToken.Trim();
             _onBatchCapture = onBatchCapture;
+            _getExcludedHosts = getExcludedHosts;
+            try
+            {
+                _computedLocalExtId = ExtensionRegistrar.ComputePathExtensionId(
+                    Path.Combine(StorageManager.BaseAppDir, "extension"));
+            }
+            catch
+            {
+                _computedLocalExtId = null;
+            }
             _dashboardHtmlBytes = Encoding.UTF8.GetBytes(GetDarkWebDashboardHtml(_authToken ?? ""));
         }
 
@@ -156,6 +171,39 @@ namespace HyperFetch
             long now = _sseClock.ElapsedMilliseconds;
             if (!force && (now - Interlocked.Read(ref _lastSseBroadcastMs)) < 350) return;
 
+            lock (_sseLock)
+            {
+                if (_sseClients.Count == 0) return;
+            }
+
+            if (force)
+            {
+                Interlocked.Exchange(ref _lastSseBroadcastMs, now);
+                BroadcastStatusCore();
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _asyncBroadcastInFlight, 1, 0) != 0)
+                return;
+
+            Interlocked.Exchange(ref _lastSseBroadcastMs, now);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    BroadcastStatusCore();
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _asyncBroadcastInFlight, 0);
+                }
+            });
+        }
+
+        private void BroadcastStatusCore()
+        {
+            if (!_running) return;
             List<SseClient> snap;
             lock (_sseLock)
             {
@@ -163,7 +211,6 @@ namespace HyperFetch
                 snap = new List<SseClient>(_sseClients);
             }
 
-            Interlocked.Exchange(ref _lastSseBroadcastMs, now);
             JavaScriptSerializer ser = new JavaScriptSerializer();
             ser.MaxJsonLength = int.MaxValue;
             object statusObj = _getStatusPayload != null ? _getStatusPayload() : new { ok = true, app = "Hyperfetch" };
@@ -226,13 +273,32 @@ namespace HyperFetch
             }
         }
 
+        private static bool IsLoopbackHostHeader(string hostHeader)
+        {
+            if (string.IsNullOrWhiteSpace(hostHeader)) return true;
+            string h = hostHeader.Trim();
+            if (h.StartsWith("[", StringComparison.Ordinal))
+            {
+                int closeBracket = h.IndexOf(']');
+                if (closeBracket <= 0) return false;
+                string ipv6 = h.Substring(1, closeBracket - 1);
+                return string.Equals(ipv6, "::1", StringComparison.OrdinalIgnoreCase);
+            }
+            int colon = h.IndexOf(':');
+            string hostPart = colon >= 0 ? h.Substring(0, colon) : h;
+            return string.Equals(hostPart, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(hostPart, "localhost", StringComparison.OrdinalIgnoreCase);
+        }
+
         private bool IsOriginAllowed(string origin)
         {
             if (string.IsNullOrWhiteSpace(origin)) return true;
-            string o = origin.Trim();
+            string o = origin.Trim().TrimEnd('/');
             if (o.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) ||
                 o.StartsWith("moz-extension://", StringComparison.OrdinalIgnoreCase))
             {
+                // Allowed at the CORS preflight layer; actual API access still requires either
+                // a valid X-Hyperfetch-Token or IsPinnedExtensionOrigin() in IsRequestAuthorized().
                 return true;
             }
             if (string.Equals(o, "http://127.0.0.1:" + _port, StringComparison.OrdinalIgnoreCase) ||
@@ -249,12 +315,16 @@ namespace HyperFetch
             return false;
         }
 
-        private static bool IsPinnedExtensionOrigin(string origin)
+        private bool IsPinnedExtensionOrigin(string origin)
         {
             if (string.IsNullOrWhiteSpace(origin)) return false;
             string o = origin.Trim().TrimEnd('/');
-            return string.Equals(o, "chrome-extension://" + ExtensionRegistrar.FixedExtensionId, StringComparison.OrdinalIgnoreCase) ||
-                   string.Equals(o, "moz-extension://" + ExtensionRegistrar.FirefoxExtensionUuidFallback, StringComparison.OrdinalIgnoreCase);
+            if (string.Equals(o, "chrome-extension://" + ExtensionRegistrar.FixedExtensionId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (!string.IsNullOrEmpty(_computedLocalExtId) &&
+                string.Equals(o, "chrome-extension://" + _computedLocalExtId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
         }
 
         private static bool FixedTimeEquals(string a, string b)
@@ -281,7 +351,9 @@ namespace HyperFetch
                 string k = parts[i].Substring(0, eq);
                 if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase))
                 {
-                    return Uri.UnescapeDataString(parts[i].Substring(eq + 1));
+                    string rawVal = parts[i].Substring(eq + 1);
+                    try { return Uri.UnescapeDataString(rawVal); }
+                    catch { return rawVal; }
                 }
             }
             return null;
@@ -347,6 +419,7 @@ namespace HyperFetch
 
                             string reqOrigin = null;
                             string reqToken = null;
+                            string reqHost = null;
                             for (int i = 1; i < lines.Length; i++)
                             {
                                 string line = lines[i];
@@ -362,10 +435,21 @@ namespace HyperFetch
                                 {
                                     reqOrigin = line.Substring(7).Trim();
                                 }
+                                else if (line.StartsWith("Host:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    reqHost = line.Substring(5).Trim();
+                                }
                                 else if (line.StartsWith("X-Hyperfetch-Token:", StringComparison.OrdinalIgnoreCase))
                                 {
                                     reqToken = line.Substring(19).Trim();
                                 }
+                            }
+
+                            if (!IsLoopbackHostHeader(reqHost))
+                            {
+                                BridgeDiagnostics.LogThrottled("api_forbidden_host", 5, "api_forbidden_host", rawPath, reqHost);
+                                WriteResponseBytes(ns, 403, "application/json; charset=utf-8", ForbiddenHostBodyBytes, null, false);
+                                return;
                             }
 
                             if (!IsOriginAllowed(reqOrigin))
@@ -415,7 +499,15 @@ namespace HyperFetch
 
                             if (method == "GET" && (path == "/" || path.StartsWith("/dashboard", StringComparison.OrdinalIgnoreCase)))
                             {
-                                WriteResponseBytes(ns, 200, "text/html; charset=utf-8", _dashboardHtmlBytes, corsOrigin);
+                                // Never expose the embedded HF_TOKEN HTML page over cross-origin / extension fetch().
+                                if (!string.IsNullOrWhiteSpace(reqOrigin) &&
+                                    (reqOrigin.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase) ||
+                                     reqOrigin.StartsWith("moz-extension://", StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    WriteResponseBytes(ns, 403, "application/json; charset=utf-8", ForbiddenOriginBodyBytes, null, false);
+                                    return;
+                                }
+                                WriteResponseBytes(ns, 200, "text/html; charset=utf-8", _dashboardHtmlBytes, null, false);
                                 return;
                             }
 
@@ -468,13 +560,14 @@ namespace HyperFetch
                                     WriteResponseBytes(ns, 400, "application/json; charset=utf-8", MissingUrlBodyBytes, corsOrigin);
                                     return;
                                 }
+                                string customExcluded = _getExcludedHosts != null ? _getExcludedHosts() : null;
                                 int queued = 0;
                                 if (_onBatchCapture != null)
                                 {
                                     _onBatchCapture(batch);
                                     for (int u = 0; u < batch.urls.Length; u++)
                                     {
-                                        if (!string.IsNullOrWhiteSpace(batch.urls[u]) && !AppConfig.IsExcludedHost(batch.urls[u], null))
+                                        if (!string.IsNullOrWhiteSpace(batch.urls[u]) && !AppConfig.IsExcludedHost(batch.urls[u], customExcluded))
                                             queued++;
                                     }
                                 }
@@ -483,7 +576,7 @@ namespace HyperFetch
                                     for (int u = 0; u < batch.urls.Length; u++)
                                     {
                                         string rawU = batch.urls[u];
-                                        if (string.IsNullOrWhiteSpace(rawU) || AppConfig.IsExcludedHost(rawU, null)) continue;
+                                        if (string.IsNullOrWhiteSpace(rawU) || AppConfig.IsExcludedHost(rawU, customExcluded)) continue;
                                         _onCapture(new CapturePayload
                                         {
                                             url = rawU.Trim(),
@@ -515,7 +608,8 @@ namespace HyperFetch
 
                                 if (payload != null && !string.IsNullOrWhiteSpace(payload.url))
                                 {
-                                    if (AppConfig.IsExcludedHost(payload.url, null))
+                                    string customExcluded = _getExcludedHosts != null ? _getExcludedHosts() : null;
+                                    if (AppConfig.IsExcludedHost(payload.url, customExcluded))
                                     {
                                         BridgeDiagnostics.Log("api_excluded", payload.url, payload.fileName);
                                         WriteResponseBytes(ns, 400, "application/json; charset=utf-8", ExcludedHostBodyBytes, corsOrigin);
@@ -923,7 +1017,7 @@ namespace HyperFetch
           <path d=""M23.5 29.5 L32 36.2 L40.5 29.5"" fill=""none"" stroke=""url(#hfH)"" stroke-width=""4.6"" stroke-linecap=""round"" stroke-linejoin=""round""/>
           <polygon points=""32,40.5 35.6,44.1 32,47.7 28.4,44.1"" fill=""url(#hfGrad)""/>
         </svg>
-        <span>Hyperfetch Accelerator - Dashboard</span>
+        <span>Hyperfetch Accelerator - Dashboard <small style=""font-weight:500;opacity:0.65;font-size:12px;margin-left:6px"">v" + AppConstants.Version + @"</small></span>
       </div>
       <div class=""hdr-controls"">
         <div id=""hdrStats"" class=""stats-pill"">Connecting...</div>
@@ -1058,7 +1152,23 @@ function applyStatusPayload(d) {
   document.getElementById('btnTheme').textContent = 'Theme: ' + (currentTheme === 'Light' ? 'White' : 'Dark');
   const selSpeed = document.getElementById('selSpeed');
   if (selSpeed && document.activeElement !== selSpeed && typeof d.speedLimitKbps === 'number') {
-    selSpeed.value = String(d.speedLimitKbps);
+    const valStr = String(d.speedLimitKbps);
+    let hasOpt = Array.from(selSpeed.options).some(o => o.value === valStr);
+    let customOpt = document.getElementById('optCustomSpeed');
+    if (!hasOpt) {
+      if (!customOpt) {
+        customOpt = document.createElement('option');
+        customOpt.id = 'optCustomSpeed';
+        selSpeed.appendChild(customOpt);
+      }
+      customOpt.value = valStr;
+      customOpt.textContent = d.speedLimitKbps >= 1024
+        ? ('Custom: ' + (d.speedLimitKbps / 1024).toFixed(1) + ' MB/s')
+        : ('Custom: ' + d.speedLimitKbps + ' KB/s');
+    } else if (customOpt && customOpt.value !== valStr) {
+      customOpt.remove();
+    }
+    selSpeed.value = valStr;
   }
   document.getElementById('hdrStats').textContent =
     `Active: ${d.activeDownloads || 0} | Total Queue: ${(d.downloads || []).length} | Port: ${d.port}`;
@@ -1086,8 +1196,10 @@ function applyStatusPayload(d) {
     const stLabel = verifying ? 'Verifying...' : (it.Status || '');
     const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-');
     const toggleDisabled = (verifying || done) ? 'disabled' : '';
-    const toggleLabel = (it.Status === 'Downloading' || verifying) ? 'Pause' : 'Resume';
+    const toggleLabel = (it.Status === 'Downloading' || it.Status === 'Connecting' || verifying) ? 'Pause' : 'Resume';
     const segs = it.Segments || [];
+    const maxConn = Number(it.MaxConnections) || 1;
+    const segLabel = (done && segs.length === 0) ? (maxConn + ' / ' + maxConn) : (segs.length + ' / ' + maxConn);
     let segBars = '';
     if (verifying) {
       segBars = `<div class=""seg-map""><div class=""prog-fill verifying"" style=""position:absolute;inset:0;height:100%;border-radius:0""></div></div>`;
@@ -1112,7 +1224,7 @@ function applyStatusPayload(d) {
         </div>
       </td>
       <td>${speedLabel}</td>
-      <td>${segs.length} / ${Number(it.MaxConnections) || 0}</td>
+      <td>${segLabel}</td>
       <td>${escHtml(it.Category)}</td>
       <td>
         <div class=""act-group"">
@@ -1126,12 +1238,14 @@ function applyStatusPayload(d) {
 function renderLast() { if (lastPayload) applyStatusPayload(lastPayload); }
 let pollInFlight = false;
 let pollTimer = null;
+let sseConnected = false;
 function scheduleNextPoll() {
   if (pollTimer) clearTimeout(pollTimer);
+  if (sseConnected) return;
   pollTimer = setTimeout(poll, document.hidden ? 2500 : 1200);
 }
 document.addEventListener('visibilitychange', function() {
-  if (!document.hidden) poll();
+  if (!document.hidden && !sseConnected) poll();
 });
 async function poll() {
   if (pollInFlight) return;
@@ -1152,8 +1266,17 @@ async function poll() {
 try {
   const sseUrl = HF_TOKEN ? ('/api/events?token=' + encodeURIComponent(HF_TOKEN)) : '/api/events';
   const es = new EventSource(sseUrl);
+  es.onopen = function() {
+    sseConnected = true;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  };
   es.onmessage = function(ev) {
+    sseConnected = true;
     try { applyStatusPayload(JSON.parse(ev.data)); } catch {}
+  };
+  es.onerror = function() {
+    sseConnected = false;
+    scheduleNextPoll();
   };
 } catch {}
 poll();
@@ -1437,18 +1560,30 @@ poll();
 
         public static string InstallAndRegisterAll(string baseDir)
         {
+            return InstallAndRegisterAll(baseDir, false);
+        }
+
+        public static string InstallAndRegisterAll(string baseDir, bool skipHeavyAssetsIfPresent)
+        {
             string extDir = Path.Combine(baseDir, "extension");
             string iconsDir = Path.Combine(extDir, "icons");
             Directory.CreateDirectory(extDir);
-            IconFactory.EnsureExtensionIcons(iconsDir);
+            if (!skipHeavyAssetsIfPresent || !File.Exists(Path.Combine(iconsDir, "icon128.png")))
+            {
+                IconFactory.EnsureExtensionIcons(iconsDir);
+            }
             try
             {
                 string legacyAbIco = Path.Combine(baseDir, "HyperFetch_ab_v2.ico");
                 if (File.Exists(legacyAbIco)) File.Delete(legacyAbIco);
                 string icoPath = Path.Combine(baseDir, "Hyperfetch.ico");
-                if (File.Exists(icoPath)) File.Delete(icoPath);
-                IconFactory.WriteMultiSizeIco(icoPath);
-                IconFactory.NotifyShellIconCacheRefresh();
+                if (!skipHeavyAssetsIfPresent || !File.Exists(icoPath))
+                {
+                    if (File.Exists(icoPath)) File.Delete(icoPath);
+                    IconFactory.WriteMultiSizeIco(icoPath);
+                    if (!skipHeavyAssetsIfPresent)
+                        IconFactory.NotifyShellIconCacheRefresh();
+                }
             }
             catch { }
 
@@ -1513,18 +1648,21 @@ poll();
             catch { }
 
             string zipPath = Path.Combine(baseDir, "HyperFetchExt.zip");
-            string tmpZipPath = zipPath + ".tmp." + System.Diagnostics.Process.GetCurrentProcess().Id;
-            try
+            if (!skipHeavyAssetsIfPresent || !File.Exists(zipPath))
             {
-                if (File.Exists(tmpZipPath)) File.Delete(tmpZipPath);
-                ZipFile.CreateFromDirectory(extDir, tmpZipPath);
-                if (File.Exists(zipPath)) File.Delete(zipPath);
-                File.Move(tmpZipPath, zipPath);
-            }
-            catch
-            {
-                try { if (File.Exists(tmpZipPath)) File.Delete(tmpZipPath); } catch { }
-                throw;
+                string tmpZipPath = zipPath + ".tmp." + System.Diagnostics.Process.GetCurrentProcess().Id;
+                try
+                {
+                    if (File.Exists(tmpZipPath)) File.Delete(tmpZipPath);
+                    ZipFile.CreateFromDirectory(extDir, tmpZipPath);
+                    if (File.Exists(zipPath)) File.Delete(zipPath);
+                    File.Move(tmpZipPath, zipPath);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmpZipPath)) File.Delete(tmpZipPath); } catch { }
+                    if (!skipHeavyAssetsIfPresent) throw;
+                }
             }
 
             return string.Format(

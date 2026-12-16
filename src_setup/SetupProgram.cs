@@ -36,6 +36,9 @@ namespace HyperFetchSetup
             string fullTarget = string.IsNullOrEmpty(targetDir)
                 ? ""
                 : Path.GetFullPath(targetDir).TrimEnd('\\', '/');
+            string fullTargetWithSep = string.IsNullOrEmpty(fullTarget)
+                ? ""
+                : (fullTarget + Path.DirectorySeparatorChar);
             int currentPid;
             using (Process cur = Process.GetCurrentProcess())
             {
@@ -55,21 +58,36 @@ namespace HyperFetchSetup
                             if (p.Id == currentPid) continue;
                             if (!string.IsNullOrEmpty(fullTarget))
                             {
+                                string exePath = null;
                                 try
                                 {
-                                    string exePath = p.MainModule != null ? p.MainModule.FileName : null;
-                                    if (!string.IsNullOrEmpty(exePath))
-                                    {
-                                        string procDir = Path.GetDirectoryName(Path.GetFullPath(exePath));
-                                        if (!string.IsNullOrEmpty(procDir) &&
-                                            !procDir.TrimEnd('\\', '/').StartsWith(fullTarget, StringComparison.OrdinalIgnoreCase))
-                                        {
-                                            continue;
-                                        }
-                                    }
+                                    exePath = p.MainModule != null ? p.MainModule.FileName : null;
                                 }
-                                catch { }
+                                catch
+                                {
+                                    // Do not blindly kill an inaccessible/elevated process from an unverified folder.
+                                    continue;
+                                }
+                                if (string.IsNullOrEmpty(exePath)) continue;
+                                string procDir = Path.GetDirectoryName(Path.GetFullPath(exePath));
+                                if (string.IsNullOrEmpty(procDir)) continue;
+                                string cleanProcDir = procDir.TrimEnd('\\', '/');
+                                bool insideTarget =
+                                    string.Equals(cleanProcDir, fullTarget, StringComparison.OrdinalIgnoreCase) ||
+                                    cleanProcDir.StartsWith(fullTargetWithSep, StringComparison.OrdinalIgnoreCase);
+                                if (!insideTarget) continue;
                             }
+
+                            try
+                            {
+                                if (p.CloseMainWindow())
+                                {
+                                    if (p.WaitForExit(600))
+                                        continue;
+                                }
+                            }
+                            catch { }
+
                             p.Kill();
                             p.WaitForExit(4000);
                         }
@@ -213,10 +231,27 @@ namespace HyperFetchSetup
                 key.SetValue("DisplayVersion", AppConstants.Version, RegistryValueKind.String);
                 key.SetValue("Publisher", "Hyperfetch", RegistryValueKind.String);
                 key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
+                key.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"), RegistryValueKind.String);
                 key.SetValue("DisplayIcon", mainExe, RegistryValueKind.String);
                 key.SetValue("UninstallString", "\"" + uninstallerExe + "\" --uninstall", RegistryValueKind.String);
+                key.SetValue("QuietUninstallString", "\"" + uninstallerExe + "\" --uninstall --silent", RegistryValueKind.String);
                 key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                 key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+
+                try
+                {
+                    long totalBytes = 0;
+                    if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
+                    {
+                        foreach (string f in Directory.GetFiles(installDir, "*", SearchOption.AllDirectories))
+                        {
+                            try { totalBytes += new FileInfo(f).Length; } catch { }
+                        }
+                    }
+                    int sizeKb = (int)Math.Max(128L, totalBytes / 1024L);
+                    key.SetValue("EstimatedSize", sizeKb, RegistryValueKind.DWord);
+                }
+                catch { }
             }
         }
 
@@ -306,7 +341,7 @@ namespace HyperFetchSetup
             if (log != null) log("[OK] Hyperfetch installation completed.");
         }
 
-        public static void RunUninstall(string installDirHint)
+        public static string ResolveRegisteredInstallDir(string installDirHint)
         {
             string installDir = installDirHint;
             try
@@ -325,6 +360,41 @@ namespace HyperFetchSetup
 
             if (string.IsNullOrEmpty(installDir))
                 installDir = DefaultInstallDir;
+            return installDir;
+        }
+
+        public static void ScheduleDirectorySelfDelete(string installDir)
+        {
+            if (string.IsNullOrWhiteSpace(installDir) || !Directory.Exists(installDir)) return;
+            try
+            {
+                string cleanDir = Path.GetFullPath(installDir).TrimEnd('\\', '/');
+                if (cleanDir.Length <= 4) return;
+                string cmdArgs = string.Format(
+                    "/c for /L %i in (1,1,5) do (ping 127.0.0.1 -n 2 > nul & rmdir /s /q \"{0}\" 2>nul & if not exist \"{0}\" exit /b 0)",
+                    cleanDir);
+                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", cmdArgs)
+                {
+                    WorkingDirectory = Path.GetTempPath(),
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (Process p = Process.Start(psi))
+                {
+                }
+            }
+            catch { }
+        }
+
+        public static void RunUninstall(string installDirHint)
+        {
+            RunUninstall(installDirHint, true);
+        }
+
+        public static void RunUninstall(string installDirHint, bool scheduleSelfDeleteNow)
+        {
+            string installDir = ResolveRegisteredInstallDir(installDirHint);
 
             StopRunningProcessesInDir(installDir);
 
@@ -367,19 +437,26 @@ namespace HyperFetchSetup
 
             if (Directory.Exists(installDir))
             {
+                string selfExe = "";
+                try { selfExe = Path.GetFullPath(Application.ExecutablePath); } catch { }
                 try
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c ping 127.0.0.1 -n 2 > nul & rmdir /s /q \"" + installDir + "\"")
+                    foreach (string f in Directory.GetFiles(installDir, "*", SearchOption.AllDirectories))
                     {
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        WindowStyle = ProcessWindowStyle.Hidden
-                    };
-                    using (Process p = Process.Start(psi))
-                    {
+                        if (!string.IsNullOrEmpty(selfExe) &&
+                            string.Equals(Path.GetFullPath(f), selfExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        DeleteFileIfExists(f);
                     }
                 }
                 catch { }
+
+                if (scheduleSelfDeleteNow)
+                {
+                    ScheduleDirectorySelfDelete(installDir);
+                }
             }
         }
     }
@@ -418,6 +495,7 @@ namespace HyperFetchSetup
         private RoundedButton _btnInstall;
         private RoundedButton _btnClose;
         private bool _completed;
+        private string _pendingSelfDeleteDir;
 
         public SetupForm() : this(false, null)
         {
@@ -437,7 +515,7 @@ namespace HyperFetchSetup
             this.Text = _isUninstallMode
                 ? "Uninstall Hyperfetch v" + AppConstants.Version
                 : "Hyperfetch Setup v" + AppConstants.Version;
-            this.Size = new Size(660, 560);
+            this.Size = new Size(664, 584);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -657,7 +735,7 @@ namespace HyperFetchSetup
             card.Controls.Add(_btnExtFolder);
 
             _btnCopyChrome = DarkTheme.CreateRoundedActionButton(
-                "Copy chrome://extensions", 194, 352, 184, 36, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Regular));
+                "Copy chrome://extensions", 194, 352, 212, 36, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Regular));
             _btnCopyChrome.IconName = "copy";
             _btnCopyChrome.CornerRadius = 18;
             _btnCopyChrome.ShowBorder = true;
@@ -754,7 +832,8 @@ namespace HyperFetchSetup
                 bool active = i == _stepIndex && !_completed;
                 Color bg = active ? DarkTheme.BgElevated : (done ? DarkTheme.BgSurface : DarkTheme.BgCanvas);
                 Color stroke = done ? DarkTheme.AccentSuccess : (active ? DarkTheme.AccentCyan : DarkTheme.BorderSubtle);
-                Color fg = done ? DarkTheme.AccentSuccess : (active ? DarkTheme.TextPrimary : DarkTheme.TextMuted);
+                Color doneFg = DarkTheme.IsLightMode ? Color.FromArgb(20, 128, 56) : DarkTheme.AccentSuccess;
+                Color fg = done ? doneFg : (active ? DarkTheme.TextPrimary : DarkTheme.TextMuted);
 
                 using (GraphicsPath gp = DarkTheme.CreateRoundRect(r, 14f))
                 using (SolidBrush sb = new SolidBrush(bg))
@@ -956,9 +1035,10 @@ namespace HyperFetchSetup
             Task.Run(() =>
             {
                 string errorMsg = null;
+                string resolvedDir = InstallerEngine.ResolveRegisteredInstallDir(_uninstallDirHint);
                 try
                 {
-                    InstallerEngine.RunUninstall(_uninstallDirHint);
+                    InstallerEngine.RunUninstall(resolvedDir, false);
                 }
                 catch (Exception ex)
                 {
@@ -977,6 +1057,7 @@ namespace HyperFetchSetup
                         return;
                     }
                     _completed = true;
+                    _pendingSelfDeleteDir = resolvedDir;
                     _stepIndex = 2;
                     _stepBar.Invalidate();
                     AppendLog("[OK] Hyperfetch has been uninstalled.");
@@ -991,6 +1072,16 @@ namespace HyperFetchSetup
                 });
             });
         }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            base.OnFormClosed(e);
+            if (!string.IsNullOrEmpty(_pendingSelfDeleteDir))
+            {
+                InstallerEngine.ScheduleDirectorySelfDelete(_pendingSelfDeleteDir);
+                _pendingSelfDeleteDir = null;
+            }
+        }
     }
 
     static class SetupProgram
@@ -998,9 +1089,22 @@ namespace HyperFetchSetup
         [DllImport("user32.dll")]
         private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        private static void EnableHighDpi()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
+            EnableHighDpi();
             IconFactory.EnsureAppUserModelId();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

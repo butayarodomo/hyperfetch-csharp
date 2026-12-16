@@ -124,8 +124,19 @@ namespace HyperFetch
 
         public ShareResolutionResult Resolve(string url, AppConfig config)
         {
-            GofileOptions opts = Gofile.GlobalOptions != null ? Gofile.GlobalOptions : GofileOptions.FromConfig(config);
-            GofileResolution res = Gofile.Resolve(url, opts);
+            GofileOptions baseOpts = Gofile.GlobalOptions != null ? Gofile.GlobalOptions.Clone() : new GofileOptions();
+            if (config != null)
+            {
+                if (!string.IsNullOrWhiteSpace(config.ProxyUrl))
+                    baseOpts.ProxyUrl = config.ProxyUrl.Trim();
+                if (config.ProxyForAllRequests)
+                    baseOpts.ProxyForAllRequests = true;
+                if (!string.IsNullOrWhiteSpace(config.GofileToken))
+                    baseOpts.AccountToken = config.GofileToken.Trim();
+                if (!string.IsNullOrWhiteSpace(config.GofileWtSalt))
+                    baseOpts.WtSalt = config.GofileWtSalt.Trim();
+            }
+            GofileResolution res = Gofile.Resolve(url, baseOpts);
             ShareResolutionResult outRes = new ShareResolutionResult
             {
                 ResolverName = Name,
@@ -133,7 +144,7 @@ namespace HyperFetch
                 FolderName = res.FolderName
             };
             string cookie = Gofile.AccountCookie(res.AccountToken);
-            string ua = opts != null ? opts.UserAgent : Gofile.DefaultUserAgent;
+            string ua = baseOpts != null ? baseOpts.UserAgent : Gofile.DefaultUserAgent;
             foreach (GofileShareFile f in res.Files)
             {
                 outRes.Files.Add(new ShareResolvedFile
@@ -155,8 +166,7 @@ namespace HyperFetch
     {
         private static readonly Regex FileDRegex = new Regex(@"/file/d/([A-Za-z0-9_-]{10,})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex QueryIdRegex = new Regex(@"[?&]id=([A-Za-z0-9_-]{10,})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        private static readonly Regex ConfirmInputRegex = new Regex("name=\"confirm\"\\s+value=\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        private static readonly Regex UuidInputRegex = new Regex("name=\"uuid\"\\s+value=\"([^\"]+)\"", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex InputTagRegex = new Regex(@"<input\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex TitleNameRegex = new Regex("<span class=\"uc-name-size\"><a[^>]*>([^<]+)</a>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public string Name { get { return "Google Drive"; } }
@@ -200,10 +210,16 @@ namespace HyperFetch
 
             string directUrl = "https://drive.usercontent.google.com/download?id=" + Uri.EscapeDataString(fileId) + "&export=download&confirm=t";
             string fileName = "gdrive_" + fileId;
+            long detectedSize = 0;
+            string cookieHeader = null;
+            CookieContainer jar = new CookieContainer();
 
+            HttpWebRequest req = null;
             try
             {
-                HttpWebRequest req = ShareResolverRegistry.CreateResolverRequest(directUrl, "GET", config);
+                req = ShareResolverRegistry.CreateResolverRequest(directUrl, "GET", config);
+                req.CookieContainer = jar;
+                req.AddRange(0, 0);
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
                     string ct = (resp.ContentType ?? "").ToLowerInvariant();
@@ -221,24 +237,57 @@ namespace HyperFetch
                             string html = sr.ReadToEnd();
                             Match tm = TitleNameRegex.Match(html);
                             if (tm.Success) fileName = WebUtility.HtmlDecode(tm.Groups[1].Value.Trim());
-                            Match cm = ConfirmInputRegex.Match(html);
-                            Match um = UuidInputRegex.Match(html);
-                            if (cm.Success)
+                            string confirmVal = ExtractInputValue(html, "confirm");
+                            string uuidVal = ExtractInputValue(html, "uuid");
+                            if (!string.IsNullOrEmpty(confirmVal))
                             {
                                 directUrl = "https://drive.usercontent.google.com/download?id=" + Uri.EscapeDataString(fileId) +
-                                    "&export=download&confirm=" + Uri.EscapeDataString(cm.Groups[1].Value);
-                                if (um.Success)
-                                    directUrl += "&uuid=" + Uri.EscapeDataString(um.Groups[1].Value);
+                                    "&export=download&confirm=" + Uri.EscapeDataString(confirmVal);
+                                if (!string.IsNullOrEmpty(uuidVal))
+                                    directUrl += "&uuid=" + Uri.EscapeDataString(uuidVal);
                             }
                         }
                     }
-                    else if (resp.ResponseUri != null)
+                    else
                     {
-                        directUrl = resp.ResponseUri.AbsoluteUri;
+                        if (resp.ResponseUri != null)
+                            directUrl = resp.ResponseUri.AbsoluteUri;
+                        long rs, re, rt;
+                        if (DownloadRunner.TryParseContentRange(resp.Headers["Content-Range"], out rs, out re, out rt) && rt > 0)
+                            detectedSize = rt;
+                        else if (resp.StatusCode == HttpStatusCode.OK && resp.ContentLength > 0)
+                            detectedSize = resp.ContentLength;
+
+                        // Abort before Close() so a 200 OK binary stream is never drained in full during resolve.
+                        if (resp.StatusCode == HttpStatusCode.OK)
+                        {
+                            try { req.Abort(); } catch { }
+                        }
+                    }
+                    try
+                    {
+                        cookieHeader = jar.GetCookieHeader(new Uri(directUrl));
+                    }
+                    catch { }
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse errResp = wex.Response as HttpWebResponse;
+                if (errResp != null)
+                {
+                    int code = (int)errResp.StatusCode;
+                    string desc = errResp.StatusDescription ?? "";
+                    try { errResp.Close(); } catch { }
+                    if (code == 401 || code == 403 || code == 404 || code == 410)
+                    {
+                        throw new InvalidOperationException(
+                            "Google Drive returned HTTP " + code +
+                            (string.IsNullOrEmpty(desc) ? "" : (" (" + desc + ")")) +
+                            ". Make sure the file exists and link sharing is public.");
                     }
                 }
             }
-            catch { }
 
             ShareResolutionResult res = new ShareResolutionResult
             {
@@ -247,17 +296,46 @@ namespace HyperFetch
             };
             res.Files.Add(new ShareResolvedFile
             {
-                Name = fileName,
+                Name = FormatUtils.SanitizeFileName(fileName),
                 DirectUrl = directUrl,
+                Size = detectedSize,
+                Cookies = string.IsNullOrWhiteSpace(cookieHeader) ? null : cookieHeader,
                 Referer = "https://drive.google.com/"
             });
             return res;
         }
 
+        private static string ExtractInputValue(string html, string targetName)
+        {
+            if (string.IsNullOrEmpty(html) || string.IsNullOrEmpty(targetName)) return null;
+            MatchCollection matches = InputTagRegex.Matches(html);
+            for (int i = 0; i < matches.Count; i++)
+            {
+                string tag = matches[i].Value;
+                Match nm = Regex.Match(tag, @"\bname\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase);
+                if (!nm.Success || !string.Equals(nm.Groups[1].Value, targetName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                Match vm = Regex.Match(tag, @"\bvalue\s*=\s*[""']([^""']*)[""']", RegexOptions.IgnoreCase);
+                if (vm.Success) return WebUtility.HtmlDecode(vm.Groups[1].Value);
+            }
+            return null;
+        }
+
         private static string ParseCdName(string cd)
         {
-            Match m = Regex.Match(cd, @"filename\*?=(?:UTF-8'')?""?([^"";\r\n]+)", RegexOptions.IgnoreCase);
-            return m.Success ? Uri.UnescapeDataString(m.Groups[1].Value.Trim()) : null;
+            if (string.IsNullOrWhiteSpace(cd)) return null;
+            Match mStar = Regex.Match(cd, @"filename\*\s*=\s*UTF-8''([^;\r\n]+)", RegexOptions.IgnoreCase);
+            if (mStar.Success)
+            {
+                string raw = mStar.Groups[1].Value.Trim().Trim('"');
+                try { return Uri.UnescapeDataString(raw); }
+                catch { return raw; }
+            }
+            Match m = Regex.Match(cd, @"filename\s*=\s*""?([^"";\r\n]+)", RegexOptions.IgnoreCase);
+            if (!m.Success) return null;
+            string plain = m.Groups[1].Value.Trim();
+            try { return Uri.UnescapeDataString(plain); }
+            catch { return plain; }
         }
     }
 
@@ -388,6 +466,9 @@ namespace HyperFetch
         private static readonly Regex DownloadBtnRegex = new Regex(
             @"aria-label=""Download file""[^>]*href=""([^""]+)""|id=""downloadButton""[^>]*href=""([^""]+)""|href=""([^""]+)""[^>]*id=""downloadButton""",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex ScrambledUrlRegex = new Regex(
+            @"data-scrambled-url=""([A-Za-z0-9+/=]+)""",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public string Name { get { return "MediaFire"; } }
 
@@ -421,6 +502,23 @@ namespace HyperFetch
             }
             if (string.IsNullOrEmpty(direct))
             {
+                Match ms = ScrambledUrlRegex.Match(html);
+                if (ms.Success)
+                {
+                    try
+                    {
+                        string decoded = Encoding.UTF8.GetString(Convert.FromBase64String(ms.Groups[1].Value));
+                        if (decoded.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                            decoded.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            direct = decoded.Trim();
+                        }
+                    }
+                    catch { }
+                }
+            }
+            if (string.IsNullOrEmpty(direct))
+            {
                 Match m2 = DirectLinkRegex.Match(html);
                 if (m2.Success) direct = WebUtility.HtmlDecode(m2.Groups[1].Value);
             }
@@ -428,7 +526,9 @@ namespace HyperFetch
                 throw new InvalidOperationException("Could not find direct download link on MediaFire page.");
 
             Uri du = new Uri(direct);
-            string name = FormatUtils.SanitizeFileName(Uri.UnescapeDataString(Path.GetFileName(du.LocalPath)));
+            string rawFile = Path.GetFileName(du.LocalPath);
+            try { rawFile = Uri.UnescapeDataString(rawFile); } catch { }
+            string name = FormatUtils.SanitizeFileName(rawFile);
             ShareResolutionResult res = new ShareResolutionResult { ResolverName = Name, SourceUrl = url };
             res.Files.Add(new ShareResolvedFile { Name = name, DirectUrl = direct, Referer = url });
             return res;
@@ -439,7 +539,7 @@ namespace HyperFetch
     {
         public static string GitHubApiBase = "https://api.github.com";
         private static readonly Regex ReleaseRegex = new Regex(
-            @"^/([^/]+)/([^/]+)/releases(?:/(latest|tag/([^/]+)))?/?$",
+            @"^/([^/]+)/([^/]+)/releases(?:/(latest|tag/(.+?)))?/?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public string Name { get { return "GitHub Releases"; } }
@@ -454,6 +554,13 @@ namespace HyperFetch
             return ReleaseRegex.IsMatch(u.AbsolutePath);
         }
 
+        private static string ReescapeSegment(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            try { return Uri.EscapeDataString(Uri.UnescapeDataString(s)); }
+            catch { return Uri.EscapeDataString(s); }
+        }
+
         public ShareResolutionResult Resolve(string url, AppConfig config)
         {
             Uri u = new Uri(url.Trim());
@@ -464,9 +571,17 @@ namespace HyperFetch
             string tag = m.Groups[4].Success ? m.Groups[4].Value : null;
 
             string apiRoot = (GitHubApiBase ?? "https://api.github.com").TrimEnd('/');
-            string apiUrl = string.IsNullOrEmpty(tag)
-                ? string.Format("{0}/repos/{1}/{2}/releases/latest", apiRoot, Uri.EscapeDataString(owner), Uri.EscapeDataString(repo))
-                : string.Format("{0}/repos/{1}/{2}/releases/tags/{3}", apiRoot, Uri.EscapeDataString(owner), Uri.EscapeDataString(repo), Uri.EscapeDataString(tag));
+            string escapedTag = null;
+            if (!string.IsNullOrEmpty(tag))
+            {
+                string[] tagParts = tag.Split('/');
+                for (int i = 0; i < tagParts.Length; i++)
+                    tagParts[i] = ReescapeSegment(tagParts[i]);
+                escapedTag = string.Join("/", tagParts);
+            }
+            string apiUrl = string.IsNullOrEmpty(escapedTag)
+                ? string.Format("{0}/repos/{1}/{2}/releases/latest", apiRoot, ReescapeSegment(owner), ReescapeSegment(repo))
+                : string.Format("{0}/repos/{1}/{2}/releases/tags/{3}", apiRoot, ReescapeSegment(owner), ReescapeSegment(repo), escapedTag);
 
             HttpWebRequest req = ShareResolverRegistry.CreateResolverRequest(apiUrl, "GET", config);
             req.Accept = "application/vnd.github+json";
@@ -501,12 +616,18 @@ namespace HyperFetch
                         long size = 0;
                         if (a.TryGetValue("size", out sizeObj) && sizeObj != null) long.TryParse(sizeObj.ToString(), out size);
                         string digest = a.TryGetValue("digest", out digestObj) && digestObj != null ? digestObj.ToString() : null;
+                        string normalizedDigest = null;
+                        if (!string.IsNullOrWhiteSpace(digest))
+                        {
+                            HashExpectation parsedHash = HashExpectation.Parse(digest, "server");
+                            if (parsedHash != null) normalizedDigest = parsedHash.ToStorageString();
+                        }
                         res.Files.Add(new ShareResolvedFile
                         {
                             Name = name,
                             DirectUrl = dlUrl,
                             Size = size,
-                            Hash = digest,
+                            Hash = normalizedDigest,
                             Referer = url
                         });
                     }
@@ -521,7 +642,7 @@ namespace HyperFetch
     public sealed class HuggingFaceResolver : IShareResolver
     {
         private static readonly Regex BlobRegex = new Regex(
-            @"^/([^/]+/[^/]+)/blob/([^/]+)/(.+)$",
+            @"^/((?:datasets/|spaces/)?[^/]+/[^/]+)/blob/([^/]+)/(.+)$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public string Name { get { return "Hugging Face"; } }
@@ -541,22 +662,40 @@ namespace HyperFetch
             Match m = BlobRegex.Match(u.AbsolutePath);
             if (!m.Success) throw new InvalidOperationException("Invalid Hugging Face file URL.");
             string resolveUrl = u.Scheme + "://" + u.Host + "/" + m.Groups[1].Value + "/resolve/" + m.Groups[2].Value + "/" + m.Groups[3].Value;
-            string fileName = FormatUtils.SanitizeFileName(Path.GetFileName(m.Groups[3].Value));
+            string rawTail = Path.GetFileName(m.Groups[3].Value);
+            try { rawTail = Uri.UnescapeDataString(rawTail); } catch { }
+            string fileName = FormatUtils.SanitizeFileName(rawTail);
             string sha256 = null;
             long size = 0;
 
             try
             {
                 HttpWebRequest req = ShareResolverRegistry.CreateResolverRequest(resolveUrl, "HEAD", config);
+                req.AllowAutoRedirect = false;
                 using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                 {
-                    if (resp.ContentLength > 0) size = resp.ContentLength;
+                    long linkedSize;
+                    if (!string.IsNullOrEmpty(resp.Headers["X-Linked-Size"]) &&
+                        long.TryParse(resp.Headers["X-Linked-Size"].Trim(), out linkedSize) &&
+                        linkedSize > 0)
+                    {
+                        size = linkedSize;
+                    }
+                    else if (resp.ContentLength > 0)
+                    {
+                        size = resp.ContentLength;
+                    }
+
                     string linked = resp.Headers["X-Linked-Etag"] ?? resp.Headers["ETag"];
                     if (!string.IsNullOrEmpty(linked))
                     {
-                        string clean = linked.Trim().Trim('"');
-                        if (clean.Length == 64 && Regex.IsMatch(clean, "^[0-9a-fA-F]{64}$"))
-                            sha256 = "sha256:" + clean.ToLowerInvariant();
+                        string clean = linked.Trim();
+                        if (!clean.StartsWith("W/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            clean = clean.Trim('"');
+                            if (clean.Length == 64 && Regex.IsMatch(clean, "^[0-9a-fA-F]{64}$"))
+                                sha256 = "sha256:" + clean.ToLowerInvariant();
+                        }
                     }
                 }
             }
@@ -604,7 +743,7 @@ namespace HyperFetch
                 string line = lines[i].Trim();
                 if (!line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase)) continue;
                 long bw = 0;
-                Match bm = Regex.Match(line, @"BANDWIDTH=(\d+)");
+                Match bm = Regex.Match(line, @"(?:^|[:,])\s*BANDWIDTH=(\d+)", RegexOptions.IgnoreCase);
                 if (bm.Success) long.TryParse(bm.Groups[1].Value, out bw);
                 for (int j = i + 1; j < lines.Length; j++)
                 {
@@ -642,8 +781,13 @@ namespace HyperFetch
                 }
                 if (line.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase))
                 {
-                    Match mm = Regex.Match(line, @"METHOD=([^,]+)");
+                    Match mm = Regex.Match(line, @"METHOD=([^,\s""]+)", RegexOptions.IgnoreCase);
                     string method = mm.Success ? mm.Groups[1].Value.Trim().ToUpperInvariant() : "NONE";
+                    Match kfm = Regex.Match(line, @"KEYFORMAT=""([^""]+)""", RegexOptions.IgnoreCase);
+                    if (kfm.Success && !string.Equals(kfm.Groups[1].Value.Trim(), "identity", StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new NotSupportedException("DRM-protected HLS stream (" + kfm.Groups[1].Value + ") cannot be decrypted.");
+                    }
                     if (method == "NONE")
                     {
                         currentKeyUrl = null;
@@ -651,10 +795,14 @@ namespace HyperFetch
                     }
                     else if (method == "AES-128")
                     {
-                        Match um = Regex.Match(line, @"URI=""([^""]+)""");
+                        Match um = Regex.Match(line, @"URI=""([^""]+)""", RegexOptions.IgnoreCase);
                         if (um.Success) currentKeyUrl = new Uri(baseUri, um.Groups[1].Value).AbsoluteUri;
-                        Match ivm = Regex.Match(line, @"IV=0x([0-9a-fA-F]{32})");
-                        currentExplicitIv = ivm.Success ? HexToBytes(ivm.Groups[1].Value) : null;
+                        Match ivm = Regex.Match(line, @"IV=0x([0-9a-fA-F]{1,32})", RegexOptions.IgnoreCase);
+                        currentExplicitIv = ivm.Success ? HexToBytes(ivm.Groups[1].Value.PadLeft(32, '0')) : null;
+                    }
+                    else
+                    {
+                        throw new NotSupportedException("Unsupported HLS encryption method '" + method + "' (only NONE and AES-128 are supported).");
                     }
                     continue;
                 }
@@ -715,8 +863,10 @@ namespace HyperFetch
             Action<DownloadItem> onUpdated)
         {
             item.IsHlsStream = true;
-            item.Status = "Connecting";
+            item.Status = DownloadStatus.Connecting;
             if (onUpdated != null) onUpdated(item);
+
+            if (token.IsCancellationRequested) return false;
 
             Uri playlistUri = new Uri(item.Url);
             string playlistBody = FetchText(item, playlistUri.AbsoluteUri, token);
@@ -733,85 +883,185 @@ namespace HyperFetch
 
             Dictionary<string, byte[]> keyCache = new Dictionary<string, byte[]>(StringComparer.Ordinal);
             item.SupportsRange = false;
-            item.Status = "Downloading";
+            item.Status = DownloadStatus.Downloading;
 
             int resumeCount = 0;
-            if (item.Segments != null && item.Segments.Count == segments.Count && File.Exists(workPath))
+            long writtenTotal = 0;
+            long existingDiskLen = File.Exists(workPath) ? new FileInfo(workPath).Length : 0;
+
+            lock (item.SyncRoot)
             {
-                for (int i = 0; i < item.Segments.Count; i++)
+                if (item.Segments != null && item.Segments.Count == segments.Count && File.Exists(workPath))
                 {
-                    if (item.Segments[i].Status == "Completed") resumeCount++;
-                    else break;
+                    long expectedOffset = 0;
+                    for (int i = 0; i < item.Segments.Count; i++)
+                    {
+                        SegmentState st = item.Segments[i];
+                        if (st != null &&
+                            st.Status == SegmentStatus.Completed &&
+                            st.StartByte == expectedOffset &&
+                            st.CurrentByte >= st.StartByte &&
+                            st.CurrentByte <= existingDiskLen)
+                        {
+                            expectedOffset = st.CurrentByte;
+                            resumeCount++;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    writtenTotal = expectedOffset;
+                    for (int j = resumeCount; j < item.Segments.Count; j++)
+                    {
+                        if (item.Segments[j] != null)
+                        {
+                            item.Segments[j].Status = SegmentStatus.Waiting;
+                            item.Segments[j].SpeedBps = 0;
+                        }
+                    }
                 }
-            }
-            else
-            {
-                item.Segments = new List<SegmentState>(segments.Count);
-                for (int i = 0; i < segments.Count; i++)
+                else
                 {
-                    item.Segments.Add(new SegmentState { Id = i + 1, StartByte = i, CurrentByte = i, EndByte = i, Status = "Waiting" });
+                    item.Segments = new List<SegmentState>(segments.Count);
+                    for (int i = 0; i < segments.Count; i++)
+                    {
+                        item.Segments.Add(new SegmentState
+                        {
+                            Id = i + 1,
+                            StartByte = 0,
+                            CurrentByte = 0,
+                            EndByte = 0,
+                            Status = SegmentStatus.Waiting
+                        });
+                    }
+                    writtenTotal = 0;
                 }
-                if (File.Exists(workPath)) File.Delete(workPath);
             }
 
             string dir = Path.GetDirectoryName(workPath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-            long writtenTotal = resumeCount > 0 && File.Exists(workPath) ? new FileInfo(workPath).Length : 0;
             item.DownloadedBytes = writtenTotal;
             Stopwatch speedSw = Stopwatch.StartNew();
+            Stopwatch metaSw = Stopwatch.StartNew();
             long speedWindowBytes = 0;
 
-            using (FileStream fs = new FileStream(workPath, resumeCount > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 131072))
+            try
             {
-                for (int i = resumeCount; i < segments.Count; i++)
+                using (FileStream fs = new FileStream(workPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite, 131072))
                 {
-                    token.ThrowIfCancellationRequested();
-                    HlsSegmentInfo seg = segments[i];
-                    SegmentState st = item.Segments[i];
-                    st.Status = "Receiving";
+                    // Truncate any partial bytes from an interrupted segment before resuming sequential writes.
+                    fs.SetLength(writtenTotal);
+                    fs.Seek(writtenTotal, SeekOrigin.Begin);
 
-                    byte[] rawSeg = FetchBytes(item, seg.Url, token);
-                    if (!string.IsNullOrEmpty(seg.KeyUrl))
+                    for (int i = resumeCount; i < segments.Count; i++)
                     {
-                        byte[] keyBytes;
-                        if (!keyCache.TryGetValue(seg.KeyUrl, out keyBytes))
+                        if (token.IsCancellationRequested)
                         {
-                            keyBytes = FetchBytes(item, seg.KeyUrl, token);
-                            keyCache[seg.KeyUrl] = keyBytes;
+                            fs.Flush(true);
+                            StorageManager.SaveItemMeta(item);
+                            return false;
                         }
-                        rawSeg = DecryptAes128(rawSeg, keyBytes, seg.Iv);
-                    }
 
-                    int offset = 0;
-                    while (offset < rawSeg.Length)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        int chunk = Math.Min(65536, rawSeg.Length - offset);
-                        GlobalSpeedLimiter.Throttle(chunk, token);
-                        if (itemLimiter != null) itemLimiter.Throttle(chunk, token);
-                        fs.Write(rawSeg, offset, chunk);
-                        offset += chunk;
-                        writtenTotal += chunk;
-                        speedWindowBytes += chunk;
-                    }
+                        HlsSegmentInfo seg = segments[i];
+                        SegmentState st;
+                        lock (item.SyncRoot)
+                        {
+                            st = item.Segments[i];
+                            st.Status = SegmentStatus.Receiving;
+                        }
 
-                    st.CurrentByte = st.EndByte + 1;
-                    st.Status = "Completed";
-                    item.DownloadedBytes = writtenTotal;
-                    long avgSeg = writtenTotal / Math.Max(1, i + 1);
-                    item.TotalBytes = Math.Max(writtenTotal, avgSeg * segments.Count);
+                        byte[] rawSeg = FetchBytes(item, seg.Url, token);
+                        if (!string.IsNullOrEmpty(seg.KeyUrl))
+                        {
+                            byte[] keyBytes;
+                            if (!keyCache.TryGetValue(seg.KeyUrl, out keyBytes))
+                            {
+                                keyBytes = FetchBytes(item, seg.KeyUrl, token);
+                                if (keyBytes == null || keyBytes.Length != 16)
+                                    throw new InvalidDataException("HLS AES-128 key must be 16 bytes.");
+                                keyCache[seg.KeyUrl] = keyBytes;
+                            }
+                            rawSeg = DecryptAes128(rawSeg, keyBytes, seg.Iv);
+                        }
 
-                    if (speedSw.ElapsedMilliseconds >= 400)
-                    {
-                        double bps = speedWindowBytes / Math.Max(0.05, speedSw.Elapsed.TotalSeconds);
-                        item.SpeedBps = bps;
-                        speedWindowBytes = 0;
-                        speedSw.Restart();
+                        long segStartOffset = writtenTotal;
+                        int offset = 0;
+                        while (offset < rawSeg.Length)
+                        {
+                            if (token.IsCancellationRequested)
+                            {
+                                lock (item.SyncRoot)
+                                {
+                                    st.Status = SegmentStatus.Paused;
+                                    st.SpeedBps = 0;
+                                }
+                                fs.SetLength(segStartOffset);
+                                fs.Flush(true);
+                                item.DownloadedBytes = segStartOffset;
+                                item.SpeedBps = 0;
+                                StorageManager.SaveItemMeta(item);
+                                return false;
+                            }
+
+                            int chunk = Math.Min(65536, rawSeg.Length - offset);
+                            GlobalSpeedLimiter.Throttle(chunk, token);
+                            if (itemLimiter != null) itemLimiter.Throttle(chunk, token);
+                            if (token.IsCancellationRequested) continue;
+
+                            fs.Write(rawSeg, offset, chunk);
+                            offset += chunk;
+                            writtenTotal += chunk;
+                            speedWindowBytes += chunk;
+                        }
+
+                        lock (item.SyncRoot)
+                        {
+                            st.StartByte = segStartOffset;
+                            st.EndByte = writtenTotal > segStartOffset ? (writtenTotal - 1) : segStartOffset;
+                            st.CurrentByte = writtenTotal;
+                            st.Status = SegmentStatus.Completed;
+                            st.SpeedBps = 0;
+                        }
+                        item.DownloadedBytes = writtenTotal;
+                        long avgSeg = writtenTotal / Math.Max(1, i + 1);
+                        item.TotalBytes = Math.Max(writtenTotal, avgSeg * segments.Count);
+
+                        if (metaSw.ElapsedMilliseconds >= 3000)
+                        {
+                            fs.Flush();
+                            StorageManager.SaveItemMeta(item);
+                            metaSw.Restart();
+                        }
+
+                        if (speedSw.ElapsedMilliseconds >= 400)
+                        {
+                            double bps = speedWindowBytes / Math.Max(0.05, speedSw.Elapsed.TotalSeconds);
+                            item.SpeedBps = bps;
+                            speedWindowBytes = 0;
+                            speedSw.Restart();
+                        }
+                        if (onUpdated != null) onUpdated(item);
                     }
-                    if (onUpdated != null) onUpdated(item);
+                    fs.Flush(true);
                 }
-                fs.Flush(true);
+            }
+            catch (OperationCanceledException)
+            {
+                item.SpeedBps = 0;
+                StorageManager.SaveItemMeta(item);
+                return false;
+            }
+            catch (WebException)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    item.SpeedBps = 0;
+                    StorageManager.SaveItemMeta(item);
+                    return false;
+                }
+                throw;
             }
 
             item.TotalBytes = writtenTotal;
@@ -828,41 +1078,115 @@ namespace HyperFetch
             req.Timeout = 20000;
             req.ReadWriteTimeout = 25000;
             req.UserAgent = Gofile.DefaultUserAgent;
-            if (item.Headers != null)
-            {
-                string val;
-                if (item.Headers.TryGetValue("User-Agent", out val) && !string.IsNullOrWhiteSpace(val)) req.UserAgent = val;
-                if (item.Headers.TryGetValue("Referer", out val) && !string.IsNullOrWhiteSpace(val)) req.Referer = val;
-                if (item.Headers.TryGetValue("Cookie", out val) && !string.IsNullOrWhiteSpace(val)) req.Headers["Cookie"] = val;
-            }
+            req.ServicePoint.Expect100Continue = false;
+            req.ServicePoint.UseNagleAlgorithm = false;
+
             HostRule hr;
             NetworkProxyHelper.ApplyProxyAndHostRules(req, url, NetworkProxyHelper.ActiveConfig, out hr);
+
+            Dictionary<string, string> headersSnap = null;
+            if (item != null)
+            {
+                lock (item.SyncRoot)
+                {
+                    if (item.Headers != null && item.Headers.Count > 0)
+                        headersSnap = new Dictionary<string, string>(item.Headers, StringComparer.OrdinalIgnoreCase);
+                }
+            }
+
+            if (headersSnap != null)
+            {
+                foreach (KeyValuePair<string, string> kv in headersSnap)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || string.IsNullOrWhiteSpace(kv.Value)) continue;
+                    string k = kv.Key.Trim();
+                    string v = kv.Value.Trim();
+                    if (k.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) req.UserAgent = v;
+                    else if (k.Equals("Referer", StringComparison.OrdinalIgnoreCase)) req.Referer = v;
+                    else if (k.Equals("Accept", StringComparison.OrdinalIgnoreCase)) req.Accept = v;
+                    else if (k.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+                             k.Equals("Authorization", StringComparison.OrdinalIgnoreCase))
+                        req.Headers[k] = v;
+                    else if (!WebHeaderCollection.IsRestricted(k) &&
+                             !k.Equals("Host", StringComparison.OrdinalIgnoreCase) &&
+                             !k.Equals("Connection", StringComparison.OrdinalIgnoreCase) &&
+                             !k.Equals("Range", StringComparison.OrdinalIgnoreCase) &&
+                             !k.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { req.Headers[k] = v; } catch { }
+                    }
+                }
+            }
             return req;
         }
 
         private static string FetchText(DownloadItem item, string url, CancellationToken token)
         {
-            HttpWebRequest req = CreateHlsRequest(item, url);
-            using (token.Register(() => { try { req.Abort(); } catch { } }))
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (Stream s = resp.GetResponseStream())
-            using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+            const int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                return sr.ReadToEnd();
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    HttpWebRequest req = CreateHlsRequest(item, url);
+                    using (token.Register(() => { try { req.Abort(); } catch { } }))
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream s = resp.GetResponseStream())
+                    using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                    {
+                        return sr.ReadToEnd();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WebException wex = ex as WebException;
+                    if (wex != null && wex.Response != null)
+                    {
+                        HttpWebResponse r = wex.Response as HttpWebResponse;
+                        int code = r != null ? (int)r.StatusCode : 0;
+                        try { wex.Response.Close(); } catch { }
+                        if (code >= 400 && code < 500 && code != 408 && code != 429) throw;
+                    }
+                    if (token.IsCancellationRequested || attempt >= maxAttempts) throw;
+                    try { token.WaitHandle.WaitOne(300 * attempt); } catch (ObjectDisposedException) { }
+                }
             }
+            throw new IOException("Failed to fetch HLS playlist.");
         }
 
         private static byte[] FetchBytes(DownloadItem item, string url, CancellationToken token)
         {
-            HttpWebRequest req = CreateHlsRequest(item, url);
-            using (token.Register(() => { try { req.Abort(); } catch { } }))
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (Stream s = resp.GetResponseStream())
-            using (MemoryStream ms = new MemoryStream())
+            const int maxAttempts = 3;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                s.CopyTo(ms);
-                return ms.ToArray();
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    HttpWebRequest req = CreateHlsRequest(item, url);
+                    using (token.Register(() => { try { req.Abort(); } catch { } }))
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (Stream s = resp.GetResponseStream())
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        s.CopyTo(ms);
+                        return ms.ToArray();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WebException wex = ex as WebException;
+                    if (wex != null && wex.Response != null)
+                    {
+                        HttpWebResponse r = wex.Response as HttpWebResponse;
+                        int code = r != null ? (int)r.StatusCode : 0;
+                        try { wex.Response.Close(); } catch { }
+                        if (code >= 400 && code < 500 && code != 408 && code != 429) throw;
+                    }
+                    if (token.IsCancellationRequested || attempt >= maxAttempts) throw;
+                    try { token.WaitHandle.WaitOne(300 * attempt); } catch (ObjectDisposedException) { }
+                }
             }
+            throw new IOException("Failed to fetch HLS segment.");
         }
 
         private static byte[] DecryptAes128(byte[] data, byte[] key, byte[] iv)
@@ -908,6 +1232,29 @@ namespace HyperFetch
             directUrl = null;
             suggestedName = null;
             error = null;
+            if (string.IsNullOrWhiteSpace(pageUrl))
+            {
+                error = "URL is empty.";
+                return false;
+            }
+            string cleanUrl = pageUrl.Trim();
+            Uri parsedUri;
+            if (!Uri.TryCreate(cleanUrl, UriKind.Absolute, out parsedUri) ||
+                (!parsedUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+                 !parsedUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)))
+            {
+                error = "Only http:// and https:// URLs are supported.";
+                return false;
+            }
+            for (int i = 0; i < cleanUrl.Length; i++)
+            {
+                if (cleanUrl[i] < 32 || cleanUrl[i] == '"')
+                {
+                    error = "URL contains unsupported control or quote characters.";
+                    return false;
+                }
+            }
+
             string exe = FindYtDlpExe();
             if (string.IsNullOrEmpty(exe))
             {
@@ -916,7 +1263,7 @@ namespace HyperFetch
             }
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo(exe, "--no-playlist -g --get-filename \"" + pageUrl.Replace("\"", "") + "\"")
+                ProcessStartInfo psi = new ProcessStartInfo(exe, "--no-playlist -f \"b\" -g --get-filename -- \"" + cleanUrl + "\"")
                 {
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
@@ -925,13 +1272,16 @@ namespace HyperFetch
                 };
                 using (Process p = Process.Start(psi))
                 {
+                    System.Threading.Tasks.Task<string> stdoutTask = p.StandardOutput.ReadToEndAsync();
+                    System.Threading.Tasks.Task<string> stderrTask = p.StandardError.ReadToEndAsync();
                     if (!p.WaitForExit(20000))
                     {
                         try { p.Kill(); } catch { }
                         error = "yt-dlp timed out.";
                         return false;
                     }
-                    string stdout = p.StandardOutput.ReadToEnd();
+                    try { System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { stdoutTask, stderrTask }, 2000); } catch { }
+                    string stdout = stdoutTask.IsCompleted ? (stdoutTask.Result ?? "") : "";
                     string[] lines = stdout.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                     for (int i = 0; i < lines.Length; i++)
                     {
@@ -942,7 +1292,7 @@ namespace HyperFetch
                             suggestedName = FormatUtils.SanitizeFileName(Path.GetFileName(l));
                     }
                     if (!string.IsNullOrEmpty(directUrl)) return true;
-                    error = p.StandardError.ReadToEnd().Trim();
+                    error = stderrTask.IsCompleted ? (stderrTask.Result ?? "").Trim() : "";
                     if (string.IsNullOrEmpty(error)) error = "yt-dlp returned no URL.";
                     return false;
                 }

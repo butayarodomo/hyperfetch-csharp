@@ -516,6 +516,10 @@ namespace HyperFetchTests
             if (t42Err != null) { Console.WriteLine("[FAIL] Test 42 memory & handle leak regression: " + t42Err); return 1; }
             Console.WriteLine("[PASS] Test 42 Zero memory/WeakReference/GDI/USER/SSE handle leaks verified across 15 lifecycle cycles");
 
+            string t43Err = RunHardeningAndBugfixRegressionTest();
+            if (t43Err != null) { Console.WriteLine("[FAIL] Test 43 hardening & bugfix regressions: " + t43Err); return 1; }
+            Console.WriteLine("[PASS] Test 43 Multi-worker limiter, SanitizeFileName, SemVer/Batch bounds, API Host/Origin & HLS pause/resume verified");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -2710,7 +2714,7 @@ namespace HyperFetchTests
                     try
                     {
                         TcpClient client = await noLocServer.AcceptTcpClientAsync().ConfigureAwait(false);
-                        Task.Run(() =>
+                        Task ignoredChild = Task.Run(() =>
                         {
                             using (client)
                             using (NetworkStream ns = client.GetStream())
@@ -2813,7 +2817,7 @@ namespace HyperFetchTests
                     try
                     {
                         TcpClient cli = await srv.AcceptTcpClientAsync().ConfigureAwait(false);
-                        Task.Run(() =>
+                        Task ignoredChild = Task.Run(() =>
                         {
                             using (cli)
                             using (NetworkStream ns = cli.GetStream())
@@ -3529,10 +3533,13 @@ namespace HyperFetchTests
             if (!Directory.Exists(extDir))
                 return "Missing extension directory at " + extDir;
             string manifestSrc = File.ReadAllText(Path.Combine(extDir, "manifest.json"), Encoding.UTF8);
-            if (manifestSrc.IndexOf("\"version\": \"1.1.0\"", StringComparison.Ordinal) < 0 ||
+            if (manifestSrc.IndexOf("\"version\": \"" + AppConstants.Version + "\"", StringComparison.Ordinal) < 0 ||
                 manifestSrc.IndexOf("http://127.0.0.1/*", StringComparison.Ordinal) < 0 ||
                 manifestSrc.IndexOf("http://localhost/*", StringComparison.Ordinal) < 0)
-                return "manifest.json missing v1.1.0 or explicit loopback host_permissions";
+                return "manifest.json missing v" + AppConstants.Version + " or explicit loopback host_permissions";
+            if (manifestSrc.IndexOf("\"scripts\"", StringComparison.Ordinal) >= 0 ||
+                manifestSrc.IndexOf("browser_specific_settings", StringComparison.Ordinal) >= 0)
+                return "manifest.json contains non-Chromium MV3 keys that trigger chrome://extensions warnings";
 
             string gofileSrc = File.ReadAllText(Path.Combine(extDir, "gofile_content.js"), Encoding.UTF8);
             if (gofileSrc.IndexOf("isUsableResponsiveAction", StringComparison.Ordinal) < 0 ||
@@ -5873,6 +5880,254 @@ namespace HyperFetchTests
                 sta.Join();
             }
             return err;
+        }
+
+        private static string RunHardeningAndBugfixRegressionTest()
+        {
+            // 1) FormatUtils.SanitizeFileName hardening (traversal, trailing dots, Windows reserved names, length cap)
+            if (FormatUtils.SanitizeFileName("..") != "download.bin" ||
+                FormatUtils.SanitizeFileName("...") != "download.bin")
+                return "SanitizeFileName failed to block '..' / '...'";
+
+            string dotExe = FormatUtils.SanitizeFileName("payload.exe. . .");
+            if (dotExe.EndsWith(".", StringComparison.Ordinal) || dotExe.EndsWith(" ", StringComparison.Ordinal))
+                return "SanitizeFileName left trailing dots/spaces: " + dotExe;
+
+            string reserved = FormatUtils.SanitizeFileName("CON.txt");
+            if (string.Equals(Path.GetFileNameWithoutExtension(reserved), "CON", StringComparison.OrdinalIgnoreCase))
+                return "SanitizeFileName failed to neutralize reserved device name CON.txt: " + reserved;
+
+            string longName = new string('a', 240) + ".zip";
+            string cappedName = FormatUtils.SanitizeFileName(longName);
+            if (cappedName.Length > 165 || !cappedName.EndsWith(".zip", StringComparison.Ordinal))
+                return "SanitizeFileName failed length cap or dropped extension: len=" + cappedName.Length + " name=" + cappedName;
+
+            // 2) BatchUrlExpander padding & overflow safety + AppUpdater SemVer comparison
+            List<string> unpadded = BatchUrlExpander.ExpandInput("https://cdn.test/part_[1-3].rar", 100);
+            if (unpadded.Count != 3 || unpadded[0] != "https://cdn.test/part_1.rar" || unpadded[2] != "https://cdn.test/part_3.rar")
+                return "BatchUrlExpander [1-3] unexpectedly zero-padded: " + (unpadded.Count > 0 ? unpadded[0] : "empty");
+
+            List<string> nearMax = BatchUrlExpander.ExpandInput("https://cdn.test/id_[2147483646-2147483647].bin", 10);
+            if (nearMax.Count != 2 || nearMax[1] != "https://cdn.test/id_2147483647.bin")
+                return "BatchUrlExpander failed near int.MaxValue";
+
+            if (AppUpdater.CompareVersions("1.3.0", "1.3.0.0") != 0)
+                return "CompareVersions expected 1.3.0 == 1.3.0.0";
+            if (AppUpdater.CompareVersions("1.3.0", "1.3.0-beta.1") <= 0)
+                return "CompareVersions expected stable 1.3.0 > pre-release 1.3.0-beta.1";
+            if (AppUpdater.CompareVersions("1.3.1", "1.3.0.9") <= 0)
+                return "CompareVersions expected 1.3.1 > 1.3.0.9";
+
+            // 3) Multi-worker PerItemSpeedLimiter accuracy + sub-64KB/s accuracy
+            PerItemSpeedLimiter multiLim = new PerItemSpeedLimiter();
+            multiLim.SetLimitKbps(256); // 256 KB/s total across 4 workers; 4 * 96 KB = 384 KB => >= 1000ms even after initial 256KB bucket
+            // Drain initial burst first so we measure steady-state multi-worker sharing accurately.
+            multiLim.Throttle(256 * 1024, CancellationToken.None);
+            Stopwatch msw = Stopwatch.StartNew();
+            Task[] workers = new Task[4];
+            for (int w = 0; w < 4; w++)
+            {
+                workers[w] = Task.Run(() => multiLim.Throttle(48 * 1024, CancellationToken.None)); // 4 * 48 KB = 192 KB @ 256 KB/s => ~750ms
+            }
+            Task.WaitAll(workers);
+            msw.Stop();
+            if (msw.ElapsedMilliseconds < 550)
+                return "Multi-worker PerItemSpeedLimiter overshoot: 192KB across 4 workers @ 256KB/s took only " + msw.ElapsedMilliseconds + "ms";
+
+            PerItemSpeedLimiter lowLim = new PerItemSpeedLimiter();
+            lowLim.SetLimitKbps(16); // 16 KB/s (previously floored to 64 KB/s!)
+            lowLim.Throttle(16 * 1024, CancellationToken.None); // drain 1s bucket
+            Stopwatch lowSw = Stopwatch.StartNew();
+            lowLim.Throttle(8 * 1024, CancellationToken.None); // 8 KB @ 16 KB/s => ~500ms (would be 125ms if floored to 64 KB/s)
+            lowSw.Stop();
+            if (lowSw.ElapsedMilliseconds < 340)
+                return "Low-rate PerItemSpeedLimiter (16KB/s) was floored too high: 8KB took " + lowSw.ElapsedMilliseconds + "ms";
+
+            // 4) LocalApiServer Host: rebinding defense, /dashboard extension block, unpinned extension 401, custom ExcludedHosts
+            TcpListener probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            int apiPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+            string tok = "hardening-token-123";
+            using (LocalApiServer api = new LocalApiServer(
+                apiPort,
+                p => { },
+                () => new { ok = true },
+                (id, act) => { },
+                tok,
+                null,
+                () => "blocked.custom.test"))
+            {
+                api.Start();
+
+                // (a) DNS rebinding Host header -> 403
+                using (TcpClient c = new TcpClient("127.0.0.1", apiPort))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    byte[] req = Encoding.ASCII.GetBytes("GET /api/ping HTTP/1.1\r\nHost: evil.rebind.attacker\r\nConnection: close\r\n\r\n");
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("403 Forbidden", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 403 for non-loopback Host header, got: " + resp;
+                }
+
+                // (b) Extension origin attempting to fetch GET / (dashboard HTML containing HF_TOKEN) -> 403
+                using (TcpClient c = new TcpClient("127.0.0.1", apiPort))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    byte[] req = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: 127.0.0.1:" + apiPort + "\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nConnection: close\r\n\r\n");
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("403 Forbidden", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 403 when extension Origin fetches GET /, got: " + resp;
+                }
+
+                // (c) Unpinned chrome-extension Origin without token -> 401 on /api/status
+                using (TcpClient c = new TcpClient("127.0.0.1", apiPort))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    byte[] req = Encoding.ASCII.GetBytes("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:" + apiPort + "\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nConnection: close\r\n\r\n");
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("401 Unauthorized", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 401 for unpinned chrome-extension without token, got: " + resp;
+                }
+
+                // (d) Custom ExcludedHosts blocks POST /api/downloads -> 400
+                using (TcpClient c = new TcpClient("127.0.0.1", apiPort))
+                using (NetworkStream ns = c.GetStream())
+                {
+                    string body = "{\"url\":\"https://sub.blocked.custom.test/file.zip\"}";
+                    string raw = "POST /api/downloads HTTP/1.1\r\nHost: 127.0.0.1:" + apiPort + "\r\nX-Hyperfetch-Token: " + tok + "\r\nContent-Type: application/json\r\nContent-Length: " + Encoding.UTF8.GetByteCount(body) + "\r\nConnection: close\r\n\r\n" + body;
+                    byte[] req = Encoding.UTF8.GetBytes(raw);
+                    ns.Write(req, 0, req.Length);
+                    string resp = ReadHttpResponseHeadAndBody(ns, 3000);
+                    if (resp.IndexOf("400 Bad Request", StringComparison.OrdinalIgnoreCase) < 0)
+                        return "Expected 400 for custom ExcludedHosts URL, got: " + resp;
+                }
+            }
+
+            // 5) HLS mid-stream pause & byte-exact resume
+            byte[] hs0 = new byte[24576];
+            byte[] hs1 = new byte[32768];
+            byte[] hs2 = new byte[28672];
+            new Random(4301).NextBytes(hs0);
+            new Random(4302).NextBytes(hs1);
+            new Random(4303).NextBytes(hs2);
+            byte[] hsAll = new byte[hs0.Length + hs1.Length + hs2.Length];
+            Buffer.BlockCopy(hs0, 0, hsAll, 0, hs0.Length);
+            Buffer.BlockCopy(hs1, 0, hsAll, hs0.Length, hs1.Length);
+            Buffer.BlockCopy(hs2, 0, hsAll, hs0.Length + hs1.Length, hs2.Length);
+
+            ManualResetEventSlim seg1Gate = new ManualResetEventSlim(false);
+            ManualResetEventSlim seg1Entered = new ManualResetEventSlim(false);
+            TcpListener hlsSrv = new TcpListener(IPAddress.Loopback, 0);
+            hlsSrv.Start();
+            int hlsPort = ((IPEndPoint)hlsSrv.LocalEndpoint).Port;
+            CancellationTokenSource hlsCts = new CancellationTokenSource();
+            Task hlsTask = Task.Run(() =>
+            {
+                while (!hlsCts.IsCancellationRequested)
+                {
+                    TcpClient cl = null;
+                    try { cl = hlsSrv.AcceptTcpClient(); }
+                    catch { break; }
+                    TcpClient cap = cl;
+                    Task ignoredHls = Task.Run(() =>
+                    {
+                        try
+                        {
+                            using (cap)
+                            using (NetworkStream ns = cap.GetStream())
+                            {
+                                byte[] rb = new byte[2048];
+                                int rn = ns.Read(rb, 0, rb.Length);
+                                if (rn <= 0) return;
+                                string req = Encoding.ASCII.GetString(rb, 0, rn);
+                                string path = req.Split(' ')[1];
+                                byte[] body;
+                                string ct = "video/mp2t";
+                                if (path == "/live.m3u8")
+                                {
+                                    ct = "application/vnd.apple.mpegurl";
+                                    body = Encoding.UTF8.GetBytes("#EXTM3U\n#EXTINF:4.0,\ns0.ts\n#EXTINF:4.0,\ns1.ts\n#EXTINF:4.0,\ns2.ts\n#EXT-X-ENDLIST\n");
+                                }
+                                else if (path == "/s0.ts") body = hs0;
+                                else if (path == "/s1.ts")
+                                {
+                                    seg1Entered.Set();
+                                    seg1Gate.Wait(3000);
+                                    body = hs1;
+                                }
+                                else body = hs2;
+
+                                byte[] hb = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: " + ct + "\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+                                ns.Write(hb, 0, hb.Length);
+                                if (path == "/s1.ts" && !seg1Gate.IsSet)
+                                {
+                                    // Write partial half of s1.ts before abort to verify truncation on resume!
+                                    ns.Write(body, 0, body.Length / 2);
+                                    ns.Flush();
+                                    Thread.Sleep(500);
+                                    return;
+                                }
+                                ns.Write(body, 0, body.Length);
+                                ns.Flush();
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            });
+
+            string tmpHlsDir = Path.Combine(Path.GetTempPath(), "hf_t43_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpHlsDir);
+            string hlsTarget = Path.Combine(tmpHlsDir, "pause_resume.ts");
+            try
+            {
+                DownloadItem hi = new DownloadItem
+                {
+                    Url = "http://127.0.0.1:" + hlsPort + "/live.m3u8",
+                    FileName = "pause_resume.ts",
+                    SavePath = hlsTarget,
+                    IsHlsStream = true,
+                    UsePartFile = true
+                };
+                using (DownloadRunner r1 = new DownloadRunner(hi, null))
+                {
+                    r1.Start();
+                    if (!seg1Entered.Wait(4000))
+                        return "HLS server never received /s1.ts request";
+                    r1.Pause();
+                    r1.WaitUntilStopped(4000);
+                }
+                if (hi.Status != "Paused")
+                    return "Expected HLS status Paused after Pause(), got " + hi.Status + " (" + hi.ErrorMessage + ")";
+
+                seg1Gate.Set();
+                using (DownloadRunner r2 = new DownloadRunner(hi, null))
+                {
+                    r2.Start();
+                    r2.WaitUntilStopped(10000);
+                }
+                if (hi.Status != "Completed")
+                    return "Expected HLS status Completed after resume, got " + hi.Status + " (" + hi.ErrorMessage + ")";
+                if (!File.Exists(hlsTarget) || Sha256Hex(File.ReadAllBytes(hlsTarget)) != Sha256Hex(hsAll))
+                    return "HLS resumed file bytes did not match expected SHA-256 (len=" + (File.Exists(hlsTarget) ? new FileInfo(hlsTarget).Length : -1) + " vs " + hsAll.Length + ")";
+            }
+            finally
+            {
+                seg1Gate.Set();
+                hlsCts.Cancel();
+                try { hlsSrv.Stop(); } catch { }
+                try { hlsTask.Wait(500); } catch { }
+                hlsCts.Dispose();
+                seg1Gate.Dispose();
+                seg1Entered.Dispose();
+                try { Directory.Delete(tmpHlsDir, true); } catch { }
+            }
+
+            return null;
         }
     }
 }

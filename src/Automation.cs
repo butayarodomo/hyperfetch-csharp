@@ -59,14 +59,17 @@ namespace HyperFetch
                 int startVal, endVal;
                 if (int.TryParse(sStr, out startVal) && int.TryParse(eStr, out endVal))
                 {
+                    bool zeroPadded = (sStr.Length > 1 && sStr[0] == '0') || (eStr.Length > 1 && eStr[0] == '0');
                     int width = Math.Max(sStr.Length, eStr.Length);
-                    int step = startVal <= endVal ? 1 : -1;
-                    int count = Math.Abs(endVal - startVal) + 1;
-                    int limit = Math.Min(count, remainingBudget);
+                    long step = startVal <= endVal ? 1L : -1L;
+                    long count = Math.Abs((long)endVal - (long)startVal) + 1L;
+                    int limit = (int)Math.Min(count, (long)remainingBudget);
                     for (int idx = 0; idx < limit; idx++)
                     {
-                        int v = startVal + (idx * step);
-                        string token = v.ToString().PadLeft(width, '0');
+                        long v = (long)startVal + ((long)idx * step);
+                        string token = zeroPadded
+                            ? v.ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(width, '0')
+                            : v.ToString(System.Globalization.CultureInfo.InvariantCulture);
                         string next = pattern.Substring(0, nm.Index) + token + pattern.Substring(nm.Index + nm.Length);
                         outList.AddRange(ExpandSinglePattern(next, remainingBudget - outList.Count));
                         if (outList.Count >= remainingBudget) break;
@@ -153,14 +156,14 @@ namespace HyperFetch
         [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface ITaskbarList3
         {
-            [PreserveSig] void HrInit();
-            [PreserveSig] void AddTab(IntPtr hwnd);
-            [PreserveSig] void DeleteTab(IntPtr hwnd);
-            [PreserveSig] void ActivateTab(IntPtr hwnd);
-            [PreserveSig] void SetActiveAlt(IntPtr hwnd);
-            [PreserveSig] void MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool fFullscreen);
-            [PreserveSig] void SetProgressValue(IntPtr hwnd, ulong ullCompleted, ulong ullTotal);
-            [PreserveSig] void SetProgressState(IntPtr hwnd, TaskbarProgressState tbpFlags);
+            [PreserveSig] int HrInit();
+            [PreserveSig] int AddTab(IntPtr hwnd);
+            [PreserveSig] int DeleteTab(IntPtr hwnd);
+            [PreserveSig] int ActivateTab(IntPtr hwnd);
+            [PreserveSig] int SetActiveAlt(IntPtr hwnd);
+            [PreserveSig] int MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool fFullscreen);
+            [PreserveSig] int SetProgressValue(IntPtr hwnd, ulong ullCompleted, ulong ullTotal);
+            [PreserveSig] int SetProgressState(IntPtr hwnd, TaskbarProgressState tbpFlags);
         }
 
         [ComImport]
@@ -173,14 +176,18 @@ namespace HyperFetch
         private readonly object _sync = new object();
         private ITaskbarList3 _taskbar;
         private bool _disposed;
+        private IntPtr _lastHwnd = IntPtr.Zero;
         private TaskbarProgressState _lastState = TaskbarProgressState.NoProgress;
+        private ulong _lastCompleted = ulong.MaxValue;
+        private ulong _lastTotal = ulong.MaxValue;
 
         public TaskbarProgressHelper()
         {
             try
             {
                 _taskbar = (ITaskbarList3)new TaskbarListCom();
-                _taskbar.HrInit();
+                if (_taskbar.HrInit() < 0)
+                    _taskbar = null;
             }
             catch
             {
@@ -196,15 +203,23 @@ namespace HyperFetch
                 if (_disposed || _taskbar == null) return;
                 try
                 {
-                    if (_lastState != state || state != TaskbarProgressState.NoProgress)
+                    bool hwndChanged = _lastHwnd != hwnd;
+                    if (hwndChanged || _lastState != state)
                     {
                         _taskbar.SetProgressState(hwnd, state);
                         _lastState = state;
                     }
                     if (state == TaskbarProgressState.Normal || state == TaskbarProgressState.Paused || state == TaskbarProgressState.Error)
                     {
-                        _taskbar.SetProgressValue(hwnd, completed, total > 0 ? total : 100);
+                        ulong effTotal = total > 0 ? total : 100UL;
+                        if (hwndChanged || _lastCompleted != completed || _lastTotal != effTotal)
+                        {
+                            _taskbar.SetProgressValue(hwnd, completed, effTotal);
+                            _lastCompleted = completed;
+                            _lastTotal = effTotal;
+                        }
                     }
+                    _lastHwnd = hwnd;
                 }
                 catch { }
             }
@@ -327,10 +342,11 @@ namespace HyperFetch
                 }
                 try
                 {
-                    Directory.CreateDirectory(destDir);
+                    string cleanDestDir = Path.GetFullPath(destDir).TrimEnd('\\', '/');
+                    Directory.CreateDirectory(cleanDestDir);
                     string args = tool.EndsWith("WinRAR.exe", StringComparison.OrdinalIgnoreCase)
-                        ? string.Format("x -o+ -y \"{0}\" \"{1}\\\"", archivePath, destDir)
-                        : string.Format("x \"{0}\" -o\"{1}\" -y", archivePath, destDir);
+                        ? string.Format("x -o+ -y \"{0}\" \"{1}\\\\\"", archivePath, cleanDestDir)
+                        : string.Format("x \"{0}\" -o\"{1}\" -y", archivePath, cleanDestDir);
                     ProcessStartInfo psi = new ProcessStartInfo(tool, args)
                     {
                         UseShellExecute = false,
@@ -346,7 +362,7 @@ namespace HyperFetch
                         }
                         if (p.ExitCode == 0)
                         {
-                            statusMessage = "Extracted to " + Path.GetFileName(destDir);
+                            statusMessage = "Extracted to " + Path.GetFileName(cleanDestDir);
                             return true;
                         }
                         statusMessage = "Archive extract exited with code " + p.ExitCode;
@@ -392,20 +408,21 @@ namespace HyperFetch
         public static bool TryDefenderScan(string filePath, out string statusMessage)
         {
             statusMessage = null;
-            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return true;
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
 
             string defenderExe = FindDefenderExe();
             if (string.IsNullOrEmpty(defenderExe))
             {
                 statusMessage = "Defender CLI not found";
-                return true;
+                return false;
             }
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo(defenderExe, "-Scan -ScanType 3 -File \"" + filePath + "\"")
+                ProcessStartInfo psi = new ProcessStartInfo(defenderExe, "-Scan -ScanType 3 -File \"" + filePath.Replace("\"", "") + "\"")
                 {
                     UseShellExecute = false,
-                    RedirectStandardOutput = true,
+                    RedirectStandardOutput = false,
+                    RedirectStandardError = false,
                     CreateNoWindow = true
                 };
                 using (Process p = Process.Start(psi))
@@ -414,7 +431,7 @@ namespace HyperFetch
                     {
                         try { p.Kill(); } catch { }
                         statusMessage = "Defender scan timed out";
-                        return true;
+                        return false;
                     }
                     if (p.ExitCode == 0)
                     {
@@ -427,13 +444,13 @@ namespace HyperFetch
                         return false;
                     }
                     statusMessage = "Defender exit " + p.ExitCode;
-                    return true;
+                    return false;
                 }
             }
             catch (Exception ex)
             {
-                statusMessage = "Defender skipped: " + ex.Message;
-                return true;
+                statusMessage = "Defender error: " + ex.Message;
+                return false;
             }
         }
 
@@ -542,28 +559,89 @@ namespace HyperFetch
 
     public static class AppUpdater
     {
+        private static readonly Regex OwnerRepoRegex = new Regex(
+            @"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$",
+            RegexOptions.Compiled);
+
         public static int CompareVersions(string a, string b)
         {
-            Version va = ParseVersion(a);
-            Version vb = ParseVersion(b);
-            return va.CompareTo(vb);
+            string preA, preB;
+            Version va = ParseNormalizedVersion(a, out preA);
+            Version vb = ParseNormalizedVersion(b, out preB);
+            int cmp = va.CompareTo(vb);
+            if (cmp != 0) return cmp;
+
+            // SemVer: a release without pre-release tag is newer than a pre-release of the same version (1.3.0 > 1.3.0-beta.1).
+            bool hasPreA = !string.IsNullOrEmpty(preA);
+            bool hasPreB = !string.IsNullOrEmpty(preB);
+            if (!hasPreA && hasPreB) return 1;
+            if (hasPreA && !hasPreB) return -1;
+            if (hasPreA && hasPreB) return string.Compare(preA, preB, StringComparison.OrdinalIgnoreCase);
+            return 0;
         }
 
-        private static Version ParseVersion(string s)
+        private static Version ParseNormalizedVersion(string s, out string preRelease)
         {
+            preRelease = null;
             if (string.IsNullOrWhiteSpace(s)) return new Version(0, 0, 0, 0);
             string clean = s.Trim().TrimStart('v', 'V');
+            int plus = clean.IndexOf('+');
+            if (plus > 0) clean = clean.Substring(0, plus);
             int dash = clean.IndexOf('-');
-            if (dash > 0) clean = clean.Substring(0, dash);
+            if (dash > 0)
+            {
+                preRelease = clean.Substring(dash + 1).Trim();
+                clean = clean.Substring(0, dash);
+            }
             Version v;
-            if (Version.TryParse(clean, out v)) return v;
+            if (Version.TryParse(clean, out v))
+            {
+                return new Version(
+                    Math.Max(0, v.Major),
+                    Math.Max(0, v.Minor),
+                    v.Build < 0 ? 0 : v.Build,
+                    v.Revision < 0 ? 0 : v.Revision);
+            }
             return new Version(0, 0, 0, 0);
+        }
+
+        private static bool TryNormalizeOwnerRepo(string rawRepo, out string ownerRepo)
+        {
+            ownerRepo = null;
+            if (string.IsNullOrWhiteSpace(rawRepo)) return false;
+            string trimmed = rawRepo.Trim();
+            Uri parsedUri;
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out parsedUri) &&
+                (parsedUri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
+                 parsedUri.Host.Equals("www.github.com", StringComparison.OrdinalIgnoreCase)))
+            {
+                string[] segs = parsedUri.AbsolutePath.Trim('/').Split('/');
+                if (segs.Length >= 2)
+                {
+                    string repoPart = segs[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+                        ? segs[1].Substring(0, segs[1].Length - 4)
+                        : segs[1];
+                    trimmed = segs[0] + "/" + repoPart;
+                }
+            }
+            else
+            {
+                trimmed = trimmed.Trim('/');
+                if (trimmed.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+                    trimmed = trimmed.Substring(0, trimmed.Length - 4);
+            }
+
+            Match m = OwnerRepoRegex.Match(trimmed);
+            if (!m.Success) return false;
+            ownerRepo = Uri.EscapeDataString(m.Groups[1].Value) + "/" + Uri.EscapeDataString(m.Groups[2].Value);
+            return true;
         }
 
         public static UpdateCheckResult CheckLatestRelease(string repo, string currentVersion, AppConfig cfg)
         {
             UpdateCheckResult res = new UpdateCheckResult();
-            if (string.IsNullOrWhiteSpace(repo) || repo.IndexOf('/') < 0)
+            string normalizedRepo;
+            if (!TryNormalizeOwnerRepo(repo, out normalizedRepo))
             {
                 res.Error = "Configure Update Repo as 'owner/repo' in Settings first.";
                 return res;
@@ -571,7 +649,7 @@ namespace HyperFetch
             try
             {
                 string apiRoot = (GitHubReleaseResolver.GitHubApiBase ?? "https://api.github.com").TrimEnd('/');
-                string url = string.Format("{0}/repos/{1}/releases/latest", apiRoot, repo.Trim().Trim('/'));
+                string url = string.Format("{0}/repos/{1}/releases/latest", apiRoot, normalizedRepo);
                 HttpWebRequest req = ShareResolverRegistry.CreateResolverRequest(url, "GET", cfg);
                 req.Accept = "application/vnd.github+json";
                 string json = ShareResolverRegistry.ReadTextResponse(req);
@@ -593,19 +671,41 @@ namespace HyperFetch
                     System.Collections.ArrayList arr = assetsObj as System.Collections.ArrayList;
                     if (arr != null)
                     {
+                        string fallbackUrl = null;
+                        string fallbackSha = null;
                         foreach (object elem in arr)
                         {
                             Dictionary<string, object> a = elem as Dictionary<string, object>;
                             if (a == null) continue;
                             string name = a.ContainsKey("name") && a["name"] != null ? a["name"].ToString() : "";
                             string dl = a.ContainsKey("browser_download_url") && a["browser_download_url"] != null ? a["browser_download_url"].ToString() : "";
-                            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(dl))
+                            if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(dl))
+                                continue;
+
+                            string dig = a.ContainsKey("digest") && a["digest"] != null ? a["digest"].ToString() : "";
+                            string parsedSha = null;
+                            if (!string.IsNullOrWhiteSpace(dig))
+                            {
+                                HashExpectation he = HashExpectation.Parse(dig, "server");
+                                if (he != null) parsedSha = he.ToStorageString();
+                            }
+
+                            if (name.IndexOf("Setup", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 res.SetupDownloadUrl = dl;
-                                string dig = a.ContainsKey("digest") && a["digest"] != null ? a["digest"].ToString() : "";
-                                if (!string.IsNullOrEmpty(dig)) res.ExpectedSha256 = dig;
+                                res.ExpectedSha256 = parsedSha;
                                 break;
                             }
+                            if (fallbackUrl == null)
+                            {
+                                fallbackUrl = dl;
+                                fallbackSha = parsedSha;
+                            }
+                        }
+                        if (string.IsNullOrEmpty(res.SetupDownloadUrl) && !string.IsNullOrEmpty(fallbackUrl))
+                        {
+                            res.SetupDownloadUrl = fallbackUrl;
+                            res.ExpectedSha256 = fallbackSha;
                         }
                     }
                 }

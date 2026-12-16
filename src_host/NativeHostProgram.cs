@@ -7,6 +7,10 @@ using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
 
+[assembly: System.Reflection.AssemblyProduct("Hyperfetch Native Host")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+
 namespace HyperFetchHost
 {
     static class NativeHostProgram
@@ -57,7 +61,7 @@ namespace HyperFetchHost
                                 ok = true,
                                 type = "pong",
                                 host = "HyperFetchHost.exe",
-                                version = "1.1.0",
+                                version = "1.3.1",
                                 port = port,
                                 token = tok,
                                 daemonAlive = IsDaemonAlive()

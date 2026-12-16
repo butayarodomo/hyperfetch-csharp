@@ -88,9 +88,37 @@ namespace LayoutDump
                             MaxConnections = 4
                         };
 
+                        DownloadItem otherDone = new DownloadItem
+                        {
+                            FileName = "q1.bin",
+                            Url = "https://example.invalid/q1.bin",
+                            SavePath = Path.Combine(Path.GetTempPath(), "q1.bin"),
+                            TotalBytes = 1048576,
+                            DownloadedBytes = 1048576,
+                            Status = "Completed",
+                            Category = "Other",
+                            MaxConnections = 1,
+                            SupportsRange = true
+                        };
+
+                        DownloadItem verifyingItem = new DownloadItem
+                        {
+                            FileName = "archive-release.7z",
+                            Url = "https://example.invalid/archive-release.7z",
+                            SavePath = Path.Combine(Path.GetTempPath(), "archive-release.7z"),
+                            TotalBytes = 268435456,
+                            DownloadedBytes = 268435456,
+                            Status = "Verifying",
+                            Category = "Compressed",
+                            MaxConnections = 8,
+                            SupportsRange = true
+                        };
+
                         items.Insert(0, running);
-                        items.Insert(1, done);
-                        items.Insert(2, failed);
+                        items.Insert(1, verifyingItem);
+                        items.Insert(2, done);
+                        items.Insert(3, otherDone);
+                        items.Insert(4, failed);
 
                         MethodInfo refresh = typeof(MainForm).GetMethod("RefreshDownloadTable", BindingFlags.NonPublic | BindingFlags.Instance);
                         refresh.Invoke(mf, null);
@@ -117,8 +145,20 @@ namespace LayoutDump
                                 Inspect("ProgressForm(scrolled)", pf);
                                 Dump(pf, "ProgressForm_scrolled");
                             }
+
+                            MethodInfo togglePart = typeof(DownloadProgressForm).GetMethod("TogglePartInfoSection", BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (togglePart != null)
+                            {
+                                togglePart.Invoke(pf, null);
+                                Pump(4);
+                                Inspect("ProgressForm(collapsed)", pf);
+                                Dump(pf, "ProgressForm_collapsed");
+                                togglePart.Invoke(pf, null);
+                                Pump(4);
+                            }
                         }
 
+                        done.PostActionStatus = "Extracted archive; Windows Defender scan: clean.";
                         using (DownloadProgressForm cf = new DownloadProgressForm(done, null))
                         {
                             cf.StartPosition = FormStartPosition.Manual;
@@ -128,31 +168,101 @@ namespace LayoutDump
                             Pump(8);
                             Inspect("CompletedForm", cf);
                             Dump(cf, "CompletedForm");
+
+                            FieldInfo manualField = typeof(DownloadProgressForm).GetField("_manualDetailsMode", BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (manualField != null) manualField.SetValue(cf, true);
+                            cf.SwitchToProgressMode();
+                            Pump(6);
+                            Inspect("ProgressForm(summaryBtn+minSize)", cf);
+                            cf.Size = cf.MinimumSize;
+                            Pump(4);
+                            Inspect("ProgressForm(minSizeWithSummary)", cf);
                         }
 
-                        Type addType = typeof(MainForm).Assembly.GetType("HyperFetch.AddDownloadDialog");
-                        if (addType != null)
+                        ShowAndInspect(new AddDownloadDialog(8, Path.GetTempPath()), "AddDownloadDialog", "AddDialog");
+                        ShowAndInspect(new ExtensionGuideDialog(() => "Registered"), "ExtensionGuideDialog", "ExtensionGuide");
+                        ShowAndInspect(new CustomSpeedDialog(2048), "CustomSpeedDialog", "CustomSpeed");
+                        ShowAndInspect(new CaptureConfirmDialog(
+                            new CapturePayload { url = "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso", fileSize = 5905580032L },
+                            Path.GetTempPath(), 8, StorageManager.LoadConfig(), null), "CaptureConfirmDialog", "CaptureConfirm");
+                        ShowAndInspect(new BatchAddDialog(8, Path.GetTempPath()), "BatchAddDialog", "BatchAdd");
+                        ShareResolutionResult fakeShare = new ShareResolutionResult { ResolverName = "Gofile", FolderName = "ReleaseBundle" };
+                        fakeShare.Files.Add(new ShareResolvedFile { Name = "part1.7z", DirectUrl = "https://example.test/part1.7z", Size = 104857600 });
+                        fakeShare.Files.Add(new ShareResolvedFile { Name = "part2.7z", DirectUrl = "https://example.test/part2.7z", Size = 52428800 });
+                        ShowAndInspect(new ShareFilePickerDialog(fakeShare), "ShareFilePickerDialog", "SharePicker");
+                        ShowAndInspect(new RefreshLinkDialog(running, StorageManager.LoadConfig()), "RefreshLinkDialog", "RefreshLink");
+                        ShowAndInspect(new DeleteConfirmDialog(2, running.FileName, false), "DeleteConfirmDialog", "DeleteConfirm");
+                        ShowAndInspect(new DownloadPropertiesDialog(done), "DownloadPropertiesDialog", "Properties");
+                        ShowAndInspect(new HostRulesDialog(new List<HostRule> { new HostRule { HostPattern = "*.gofile.io", MaxConnections = 8, SpeedLimitKbps = 0 } }), "HostRulesDialog", "HostRules");
+                        ShowAndInspect(new ShutdownCountdownDialog("Hibernate"), "ShutdownCountdownDialog", "ShutdownCountdown");
+
+                        using (OptionsDialog od = new OptionsDialog(StorageManager.LoadConfig()))
                         {
-                            try
+                            od.StartPosition = FormStartPosition.Manual;
+                            od.Location = new Point(-3000, 60);
+                            od.ShowInTaskbar = false;
+                            od.Show();
+                            for (int tab = 0; tab < 5; tab++)
                             {
-                            using (Form dlg = (Form)Activator.CreateInstance(addType))
-                            {
-                                dlg.StartPosition = FormStartPosition.Manual;
-                                dlg.Location = new Point(-3000, 60);
-                                dlg.ShowInTaskbar = false;
-                                dlg.Show();
-                                Pump(6);
-                                Inspect("AddDownloadDialog", dlg);
-                                Dump(dlg, "AddDialog");
+                                od.SelectTab(tab);
+                                Pump(4);
+                                Inspect("OptionsDialog(tab" + tab + ")", od);
+                                Dump(od, "OptionsDialog_tab" + tab);
                             }
-                            }
-                            catch (Exception ex) { Console.WriteLine("dialog skipped: " + ex.GetType().Name); }
                         }
 
+                        // ---- LIGHT MODE VERIFICATION ----
                         mf.ApplyThemeMode("Light");
                         Pump(8);
                         Inspect("MainForm(light)", mf);
                         Dump(mf, "MainForm_light");
+
+                        using (DownloadProgressForm pfl = new DownloadProgressForm(running, null))
+                        {
+                            pfl.StartPosition = FormStartPosition.Manual;
+                            pfl.Location = new Point(-3000, 60);
+                            pfl.ShowInTaskbar = false;
+                            DarkTheme.ApplyThemeToControlTree(pfl);
+                            pfl.Show();
+                            Pump(6);
+                            Inspect("ProgressForm(light)", pfl);
+                            Dump(pfl, "ProgressForm_light");
+                        }
+
+                        using (DownloadProgressForm cfl = new DownloadProgressForm(done, null))
+                        {
+                            cfl.StartPosition = FormStartPosition.Manual;
+                            cfl.Location = new Point(-3000, 60);
+                            cfl.ShowInTaskbar = false;
+                            DarkTheme.ApplyThemeToControlTree(cfl);
+                            cfl.Show();
+                            Pump(6);
+                            Inspect("CompletedForm(light)", cfl);
+                            Dump(cfl, "CompletedForm_light");
+                        }
+
+                        ShowAndInspect(new AddDownloadDialog(8, Path.GetTempPath()), "AddDownloadDialog(light)", "AddDialog_light");
+                        ShowAndInspect(new DeleteConfirmDialog(2, running.FileName, false), "DeleteConfirmDialog(light)", "DeleteConfirm_light");
+                        ShowAndInspect(new CaptureConfirmDialog(
+                            new CapturePayload { url = "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso", fileSize = 5905580032L },
+                            Path.GetTempPath(), 8, StorageManager.LoadConfig(), null), "CaptureConfirmDialog(light)", "CaptureConfirm_light");
+
+                        using (OptionsDialog odl = new OptionsDialog(StorageManager.LoadConfig()))
+                        {
+                            odl.StartPosition = FormStartPosition.Manual;
+                            odl.Location = new Point(-3000, 60);
+                            odl.ShowInTaskbar = false;
+                            DarkTheme.ApplyThemeToControlTree(odl);
+                            odl.Show();
+                            for (int tab = 0; tab < 5; tab++)
+                            {
+                                odl.SelectTab(tab);
+                                Pump(4);
+                                Inspect("OptionsDialog_light(tab" + tab + ")", odl);
+                                Dump(odl, "OptionsDialog_light_tab" + tab);
+                            }
+                        }
+
                         mf.ApplyThemeMode("Dark");
 
                         mf.Size = mf.MinimumSize;
@@ -161,18 +271,8 @@ namespace LayoutDump
                         mf.Size = new Size(1180, 700);
                         Pump(4);
 
-                        using (OptionsDialog od = new OptionsDialog(StorageManager.LoadConfig()))
-                        {
-                            od.StartPosition = FormStartPosition.Manual;
-                            od.Location = new Point(-3000, 60);
-                            od.ShowInTaskbar = false;
-                            od.Show();
-                            Pump(6);
-                            Inspect("OptionsDialog", od);
-                            Dump(od, "OptionsDialog");
-                        }
-
                         Report();
+                        if (Problems.Count > 0) exit = 2;
                         mf.Close();
                         Application.DoEvents();
                     }
@@ -187,6 +287,22 @@ namespace LayoutDump
             t.Start();
             t.Join(90000);
             return exit;
+        }
+
+        static void ShowAndInspect(Form dlg, string inspectLabel, string dumpTag)
+        {
+            using (dlg)
+            {
+                dlg.StartPosition = FormStartPosition.Manual;
+                dlg.Location = new Point(-3000, 60);
+                dlg.ShowInTaskbar = false;
+                if (DarkTheme.IsLightMode) DarkTheme.ApplyThemeToControlTree(dlg);
+                dlg.Show();
+                Pump(5);
+                Inspect(inspectLabel, dlg);
+                Dump(dlg, dumpTag);
+                dlg.Close();
+            }
         }
 
         static void Pump(int rounds)
@@ -229,19 +345,47 @@ namespace LayoutDump
                 }
 
                 Label lbl = c as Label;
-                if (lbl != null && !string.IsNullOrEmpty(lbl.Text) && lbl.AutoSize == false)
+                if (lbl != null && !string.IsNullOrEmpty(lbl.Text) && lbl.AutoSize == false && !lbl.AutoEllipsis)
                 {
                     Size need = TextRenderer.MeasureText(lbl.Text, lbl.Font);
-                    if (need.Width > b.Width + 1)
-                        Problems.Add("CLIPPED  " + here + " textW=" + need.Width + " box=" + b.Width + " font=" + lbl.Font.FontFamily.Name + " " + lbl.Font.SizeInPoints.ToString("0.0"));
+                    int avail = b.Width - lbl.Padding.Horizontal;
+                    if (need.Width > avail + 2)
+                        Problems.Add("CLIPPED  " + here + " textW=" + need.Width + " avail=" + avail + " font=" + lbl.Font.FontFamily.Name + " " + lbl.Font.SizeInPoints.ToString("0.0"));
                 }
 
-                Button btn = c as Button;
-                if (btn != null && !string.IsNullOrEmpty(btn.Text))
+                CheckBox chk = c as CheckBox;
+                if (chk != null && !string.IsNullOrEmpty(chk.Text))
                 {
-                    Size need = TextRenderer.MeasureText(btn.Text, btn.Font);
-                    if (need.Width > b.Width - 8)
-                        Problems.Add("BTN-TIGHT " + here + " textW=" + need.Width + " box=" + b.Width);
+                    Size need = TextRenderer.MeasureText(chk.Text, chk.Font);
+                    if (need.Width + 20 > b.Width + 2)
+                        Problems.Add("CHK-CLIP " + here + " textW=" + need.Width + "+20 box=" + b.Width);
+                }
+
+                RadioButton rb = c as RadioButton;
+                if (rb != null && !string.IsNullOrEmpty(rb.Text))
+                {
+                    Size need = TextRenderer.MeasureText(rb.Text, rb.Font);
+                    if (need.Width + 20 > b.Width + 2)
+                        Problems.Add("RAD-CLIP " + here + " textW=" + need.Width + "+20 box=" + b.Width);
+                }
+
+                RoundedButton rbtn = c as RoundedButton;
+                if (rbtn != null && !string.IsNullOrEmpty(rbtn.Text))
+                {
+                    Size need = TextRenderer.MeasureText(rbtn.Text, rbtn.Font);
+                    int iconExtra = rbtn.HasAddUrlBadge ? 28 : ((!rbtn.IconAboveText && !string.IsNullOrEmpty(rbtn.IconName)) ? 20 : 0);
+                    if (need.Width + iconExtra > b.Width - 6)
+                        Problems.Add("RBTN-TIGHT " + here + " textW=" + need.Width + " iconExtra=" + iconExtra + " box=" + b.Width);
+                }
+                else
+                {
+                    Button btn = c as Button;
+                    if (btn != null && !string.IsNullOrEmpty(btn.Text))
+                    {
+                        Size need = TextRenderer.MeasureText(btn.Text, btn.Font);
+                        if (need.Width > b.Width - 8)
+                            Problems.Add("BTN-TIGHT " + here + " textW=" + need.Width + " box=" + b.Width);
+                    }
                 }
 
                 // Sibling overlap check across all controls (labels, buttons, inputs, panels).

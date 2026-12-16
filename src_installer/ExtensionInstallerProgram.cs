@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using HyperFetch;
 
@@ -180,6 +181,18 @@ namespace HyperFetchInstaller
 
     static class ExtensionInstallerProgram
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        private static void EnableHighDpi()
+        {
+            try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -257,6 +270,7 @@ namespace HyperFetchInstaller
                 }
             }
 
+            EnableHighDpi();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new InstallerForm(baseDir));

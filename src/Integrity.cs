@@ -290,6 +290,11 @@ namespace HyperFetch
 
         public static HashExpectation FromResponse(HttpWebResponse resp, out string rawHeader)
         {
+            return FromResponse(resp, false, null, 0, out rawHeader);
+        }
+
+        public static HashExpectation FromResponse(HttpWebResponse resp, bool isPartial206, byte[] probeSample, int probeSampleLen, out string rawHeader)
+        {
             rawHeader = null;
             if (resp == null) return null;
 
@@ -297,20 +302,35 @@ namespace HyperFetch
 
             foreach (string name in HeaderNames)
             {
+                // RFC 9530 Content-Digest and RFC 2616 Content-MD5 on 206 Partial Content
+                // describe the partial range payload, NOT the complete representation.
+                if (isPartial206 &&
+                    (string.Equals(name, "Content-Digest", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(name, "Content-MD5", StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
                 string raw;
                 try { raw = resp.Headers[name]; }
                 catch { continue; }
                 if (string.IsNullOrWhiteSpace(raw)) continue;
-
-                rawHeader = name + ": " + raw.Trim();
 
                 string[] parts = raw.Split(',');
                 foreach (string part in parts)
                 {
                     HashExpectation candidate = HashExpectation.FromHeaderValue(name, part, name);
                     if (candidate == null) continue;
+                    if (isPartial206 && probeSample != null && probeSampleLen > 0 &&
+                        FileHasher.MatchesBufferDigest(probeSample, probeSampleLen, candidate))
+                    {
+                        continue;
+                    }
                     if (best == null || HashExpectation.Strength(candidate.Algo) > HashExpectation.Strength(best.Algo))
+                    {
                         best = candidate;
+                        rawHeader = name + ": " + raw.Trim();
+                    }
                 }
             }
 
@@ -326,7 +346,6 @@ namespace HyperFetch
     {
         private const int HashReadBufferBytes = 81920; // < 85 KB LOH threshold
         private static readonly byte[] EmptyBytes = new byte[0];
-        private static uint[] _crcTable;
 
         public static string ToHex(byte[] value)
         {
@@ -358,24 +377,6 @@ namespace HyperFetch
             }
         }
 
-        private static uint[] GetCrcTable()
-        {
-            uint[] table = _crcTable;
-            if (table == null)
-            {
-                table = new uint[256];
-                for (uint i = 0; i < 256; i++)
-                {
-                    uint c = i;
-                    for (int k = 0; k < 8; k++)
-                        c = ((c & 1) != 0) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-                    table[i] = c;
-                }
-                _crcTable = table;
-            }
-            return table;
-        }
-
         private static byte[] FinalizeCrc32(uint crc)
         {
             crc ^= 0xFFFFFFFFu;
@@ -383,6 +384,33 @@ namespace HyperFetch
             {
                 (byte)(crc >> 24), (byte)(crc >> 16), (byte)(crc >> 8), (byte)crc
             };
+        }
+
+        internal static bool MatchesBufferDigest(byte[] data, int count, HashExpectation expected)
+        {
+            if (data == null || count < 0 || count > data.Length || expected == null || expected.Value == null)
+                return false;
+            try
+            {
+                byte[] actual;
+                if (expected.Algo == HashAlgorithmKind.Crc32)
+                {
+                    uint crc = FileIntegrity.UpdateCrc32(0xFFFFFFFFu, data, 0, count);
+                    actual = FinalizeCrc32(crc);
+                }
+                else
+                {
+                    using (HashAlgorithm h = CreateHashAlgorithm(expected.Algo))
+                    {
+                        actual = h.ComputeHash(data, 0, count);
+                    }
+                }
+                return DigestsEqual(expected.Value, actual);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static byte[] Compute(string path, HashAlgorithmKind algo, out string problem)
@@ -401,13 +429,11 @@ namespace HyperFetch
                     byte[] buffer = new byte[HashReadBufferBytes];
                     if (algo == HashAlgorithmKind.Crc32)
                     {
-                        uint[] table = GetCrcTable();
                         uint crc = 0xFFFFFFFFu;
                         int read;
                         while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
                         {
-                            for (int i = 0; i < read; i++)
-                                crc = table[(crc ^ buffer[i]) & 0xFF] ^ (crc >> 8);
+                            crc = FileIntegrity.UpdateCrc32(crc, buffer, 0, read);
                         }
                         return FinalizeCrc32(crc);
                     }
@@ -480,7 +506,6 @@ namespace HyperFetch
                     HashAlgorithm second = (needSecondAlgo && !needCrc) ? CreateHashAlgorithm(expected.Algo) : null;
                     try
                     {
-                        uint[] crcTable = needCrc ? GetCrcTable() : null;
                         uint crc = 0xFFFFFFFFu;
                         byte[] buffer = new byte[HashReadBufferBytes];
                         int read;
@@ -489,8 +514,7 @@ namespace HyperFetch
                             sha256.TransformBlock(buffer, 0, read, null, 0);
                             if (needCrc)
                             {
-                                for (int i = 0; i < read; i++)
-                                    crc = crcTable[(crc ^ buffer[i]) & 0xFF] ^ (crc >> 8);
+                                crc = FileIntegrity.UpdateCrc32(crc, buffer, 0, read);
                             }
                             else if (second != null)
                             {
@@ -577,12 +601,26 @@ namespace HyperFetch
 
         public static bool Check(string directory, long neededBytes, out long freeBytes, out string problem)
         {
+            return Check(directory, neededBytes, null, out freeBytes, out problem);
+        }
+
+        public static bool Check(string directory, long neededBytes, string existingFilePath, out long freeBytes, out string problem)
+        {
             freeBytes = -1;
             problem = null;
             if (neededBytes <= 0) return true;
 
             try
             {
+                long additionalNeeded = neededBytes;
+                if (!string.IsNullOrEmpty(existingFilePath) && File.Exists(existingFilePath))
+                {
+                    long existingLen = new FileInfo(existingFilePath).Length;
+                    if (existingLen > 0)
+                        additionalNeeded = Math.Max(0L, neededBytes - existingLen);
+                }
+                if (additionalNeeded <= 0) return true;
+
                 string dir = directory;
                 while (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                     dir = Path.GetDirectoryName(dir);
@@ -595,12 +633,13 @@ namespace HyperFetch
                 if (!drive.IsReady) return true;
 
                 freeBytes = drive.AvailableFreeSpace;
-                if (freeBytes >= neededBytes + ReserveBytes) return true;
+                if (freeBytes >= ReserveBytes && (freeBytes - ReserveBytes) >= additionalNeeded)
+                    return true;
 
                 problem = string.Format(
                     "Not enough free disk space on {0}: {1} is needed but only {2} is available. " +
                     "Free some space, then press Resume.",
-                    drive.Name.TrimEnd('\\'), FormatUtils.FormatBytes(neededBytes), FormatUtils.FormatBytes(freeBytes));
+                    drive.Name.TrimEnd('\\'), FormatUtils.FormatBytes(additionalNeeded), FormatUtils.FormatBytes(freeBytes));
                 return false;
             }
             catch

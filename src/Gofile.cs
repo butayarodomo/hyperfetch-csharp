@@ -162,7 +162,11 @@ namespace HyperFetch
         private const int MaxFilesPerShare = 5000;
 
         /// <summary>Options used by the running app (and by tests that drive the resolver directly).</summary>
-        public static GofileOptions GlobalOptions = new GofileOptions();
+        public static volatile GofileOptions GlobalOptions = new GofileOptions();
+
+        /// <summary>Optional delegate registered by NetworkProxyHelper so SOCKS5 proxies work inside Gofile API calls
+        /// without introducing a hard compile-time dependency from SHARED_UI_SRC on NetworkHelpers.cs.</summary>
+        public static Func<string, IWebProxy> CustomProxyBuilder;
 
         // ------------------------------------------------------------------ URL shape
 
@@ -277,6 +281,13 @@ namespace HyperFetch
 
         private static IWebProxy GetCachedProxy(string proxyUrl)
         {
+            string trimmed = (proxyUrl ?? "").Trim();
+            if ((trimmed.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase) ||
+                 trimmed.StartsWith("socks5h://", StringComparison.OrdinalIgnoreCase)) &&
+                CustomProxyBuilder != null)
+            {
+                return CustomProxyBuilder(trimmed);
+            }
             lock (ProxyCacheLock)
             {
                 if (string.Equals(_cachedProxyUrl, proxyUrl, StringComparison.Ordinal) && _cachedProxy != null)
@@ -310,17 +321,19 @@ namespace HyperFetch
         {
             string text = (proxyUrl ?? "").Trim();
             if (text.Length == 0) return null;
+
             if (!text.Contains("://")) text = "http://" + text;
 
             Uri uri;
             if (!Uri.TryCreate(text, UriKind.Absolute, out uri))
                 throw new FormatException("Proxy must look like http://user:pass@host:port");
 
-            if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
-                throw new FormatException("Only http:// proxies are supported (the .NET Framework HttpWebRequest cannot speak SOCKS).");
+            if (!uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+                !uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+                throw new FormatException("Only http:// (or socks5://) proxies are supported.");
 
-            int port = uri.Port > 0 ? uri.Port : 8080;
-            WebProxy proxy = new WebProxy(uri.Host, port);
+            int port = uri.Port > 0 ? uri.Port : (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) ? 443 : 8080);
+            WebProxy proxy = new WebProxy(uri.Scheme + "://" + uri.Host + ":" + port);
             if (!string.IsNullOrEmpty(uri.UserInfo))
             {
                 string[] parts = uri.UserInfo.Split(new char[] { ':' }, 2);
@@ -658,17 +671,61 @@ namespace HyperFetch
 
         private static Dictionary<string, object> FetchContents(string contentId, string token, GofileOptions options, GofileResolution resolution)
         {
+            Dictionary<string, object> firstPage = FetchContentsPage(contentId, 1, ref token, options, resolution);
+            if (firstPage == null) return null;
+
+            int totalPages = 1;
+            if (firstPage.ContainsKey("totalPages"))
+            {
+                int tp = (int)ToInt64(firstPage["totalPages"]);
+                if (tp > 1) totalPages = Math.Min(tp, 5);
+            }
+            else if (firstPage.ContainsKey("childrenCount"))
+            {
+                long cc = ToInt64(firstPage["childrenCount"]);
+                if (cc > 1000) totalPages = (int)Math.Min(5L, (cc + 999L) / 1000L);
+            }
+
+            if (totalPages > 1 && firstPage.ContainsKey("children") && firstPage["children"] is IDictionary<string, object>)
+            {
+                IDictionary<string, object> mergedChildren = (IDictionary<string, object>)firstPage["children"];
+                for (int page = 2; page <= totalPages; page++)
+                {
+                    try
+                    {
+                        Dictionary<string, object> nextData = FetchContentsPage(contentId, page, ref token, options, resolution);
+                        if (nextData == null || !nextData.ContainsKey("children")) break;
+                        IDictionary<string, object> nextChildren = nextData["children"] as IDictionary<string, object>;
+                        if (nextChildren == null || nextChildren.Count == 0) break;
+                        foreach (KeyValuePair<string, object> kv in nextChildren)
+                        {
+                            if (!mergedChildren.ContainsKey(kv.Key))
+                                mergedChildren[kv.Key] = kv.Value;
+                        }
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return firstPage;
+        }
+
+        private static Dictionary<string, object> FetchContentsPage(string contentId, int page, ref string token, GofileOptions options, GofileResolution resolution)
+        {
             string url = ApiBase + "/contents/" + Uri.EscapeDataString(contentId) +
-                "?contentFilter=&page=1&pageSize=1000&sortField=createTime&sortDirection=-1&maxdepth=1";
+                "?contentFilter=&page=" + page.ToString(CultureInfo.InvariantCulture) + "&pageSize=1000&sortField=createTime&sortDirection=-1&maxdepth=1";
 
             int[] rateLimitDelays = new int[] { 2000, 5000, 10000 };
             int windowOffset = 0;
+            int windowRetryStage = 0;
             int rateLimitAttempt = 0;
-            bool windowRetried = false;
             bool tokenRetried = false;
             string lastStatus = null;
 
-            for (int attempt = 0; attempt < 6; attempt++)
+            for (int attempt = 0; attempt < 7; attempt++)
             {
                 DateTime now = options.Clock != null ? options.Clock() : DateTime.UtcNow;
                 if (windowOffset != 0) now = now.AddSeconds(windowOffset * WebsiteTokenWindowSeconds);
@@ -726,12 +783,18 @@ namespace HyperFetch
                 if (status == "error-notPremium")
                 {
                     // A correct website token passes the premium gate; this answer means the
-                    // token was rejected. Try the previous 4-hour window first (a clock-boundary
-                    // mismatch looks identical), then blame a rotated salt.
-                    if (!windowRetried)
+                    // token was rejected. Try the previous and next 4-hour windows first (a clock-boundary
+                    // mismatch in either direction looks identical), then blame a rotated salt.
+                    if (windowRetryStage == 0)
                     {
-                        windowRetried = true;
+                        windowRetryStage = 1;
                         windowOffset = -1;
+                        continue;
+                    }
+                    if (windowRetryStage == 1)
+                    {
+                        windowRetryStage = 2;
+                        windowOffset = 1;
                         continue;
                     }
                     throw new GofileException(status,
@@ -753,6 +816,8 @@ namespace HyperFetch
                         if (!string.Equals(fresh, token, StringComparison.Ordinal))
                         {
                             token = fresh;
+                            windowOffset = 0;
+                            windowRetryStage = 0;
                             if (resolution != null) resolution.AccountToken = fresh;
                             continue;
                         }

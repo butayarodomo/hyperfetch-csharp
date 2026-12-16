@@ -6,6 +6,10 @@ using System.Text;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyProduct("Hyperfetch")]
+[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+
 namespace HyperFetch
 {
     /// <summary>
@@ -27,27 +31,37 @@ namespace HyperFetch
             ".gz", ".gzip", ".tar", ".bz2", ".xz", ".zst", ".apk", ".dmg", ".cab", ".dll", ".sys"
         };
 
-        private static uint[] _crcTable;
-
-        private static uint ComputeCrc32(byte[] data, int offset, int count)
+        public static bool IsBinaryNonHtmlExtension(string ext)
         {
-            uint[] table = _crcTable;
-            if (table == null)
+            return !string.IsNullOrEmpty(ext) && BinaryNonHtmlExtensions.Contains(ext);
+        }
+
+        private static readonly uint[] CrcTable = BuildCrcTable();
+
+        private static uint[] BuildCrcTable()
+        {
+            uint[] table = new uint[256];
+            for (uint i = 0; i < 256; i++)
             {
-                table = new uint[256];
-                for (uint i = 0; i < 256; i++)
-                {
-                    uint c = i;
-                    for (int k = 0; k < 8; k++)
-                        c = ((c & 1) != 0) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-                    table[i] = c;
-                }
-                _crcTable = table;
+                uint c = i;
+                for (int k = 0; k < 8; k++)
+                    c = ((c & 1) != 0) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                table[i] = c;
             }
-            uint crc = 0xFFFFFFFFu;
+            return table;
+        }
+
+        public static uint UpdateCrc32(uint crc, byte[] data, int offset, int count)
+        {
+            uint[] table = CrcTable;
             for (int i = 0; i < count; i++)
                 crc = table[(crc ^ data[offset + i]) & 0xFF] ^ (crc >> 8);
-            return crc ^ 0xFFFFFFFFu;
+            return crc;
+        }
+
+        public static uint ComputeCrc32(byte[] data, int offset, int count)
+        {
+            return UpdateCrc32(0xFFFFFFFFu, data, offset, count) ^ 0xFFFFFFFFu;
         }
 
         private static bool MatchesMagic(byte[] buf, int len, byte[] magic)
@@ -85,6 +99,17 @@ namespace HyperFetch
                 start = 3;
 
             string prefix = Encoding.UTF8.GetString(headBuf, start, headRead - start).TrimStart();
+            while (prefix.StartsWith("<!--", StringComparison.Ordinal))
+            {
+                int closeComment = prefix.IndexOf("-->", 4, StringComparison.Ordinal);
+                if (closeComment < 0) break;
+                prefix = prefix.Substring(closeComment + 3).TrimStart();
+            }
+            if (prefix.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase))
+            {
+                int closeXml = prefix.IndexOf("?>", 5, StringComparison.Ordinal);
+                if (closeXml >= 0) prefix = prefix.Substring(closeXml + 2).TrimStart();
+            }
             bool hasHtmlStart =
                 prefix.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase) ||
                 prefix.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
@@ -163,11 +188,6 @@ namespace HyperFetch
             problem = null;
             if (length < 30) return true; // smaller than a 30-byte ZIP local file header (synthetic stub)
             int tailLen = (int)Math.Min(length, 65557L);
-            if (tailLen < 22)
-            {
-                problem = "ZIP archive is truncated or corrupted: missing/invalid End of Central Directory.";
-                return false;
-            }
             byte[] tail = new byte[tailLen];
             fs.Seek(length - tailLen, SeekOrigin.Begin);
             int read = 0;
@@ -181,6 +201,9 @@ namespace HyperFetch
             {
                 if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06)
                 {
+                    ushort commentLen = BitConverter.ToUInt16(tail, i + 20);
+                    if (i + 22 + commentLen > read)
+                        continue;
                     uint cdSize = BitConverter.ToUInt32(tail, i + 12);
                     uint cdOffset = BitConverter.ToUInt32(tail, i + 16);
                     if (cdSize != 0xFFFFFFFFu && cdOffset != 0xFFFFFFFFu)
@@ -382,12 +405,34 @@ namespace HyperFetch
                     if (fs.Read(header, 0, header.Length) != header.Length) return true;
                     if (!(header[0] == 'P' && header[1] == 'E' && header[2] == 0 && header[3] == 0)) return true;
 
-                    int sectionCount = BitConverter.ToInt16(header, 6);
-                    int optionalHeaderSize = BitConverter.ToInt16(header, 20);
+                    int sectionCount = BitConverter.ToUInt16(header, 6);
+                    int optionalHeaderSize = BitConverter.ToUInt16(header, 20);
                     if (sectionCount <= 0 || sectionCount > 96) return true;
 
-                    long sectionTableOffset = (long)peOffset + 24 + optionalHeaderSize;
+                    long optionalHeaderOffset = (long)peOffset + 24;
+                    long sectionTableOffset = optionalHeaderOffset + optionalHeaderSize;
                     long declaredEnd = sectionTableOffset;
+
+                    if (optionalHeaderSize >= 136 && optionalHeaderOffset <= length - optionalHeaderSize)
+                    {
+                        byte[] optBuf = new byte[Math.Min(optionalHeaderSize, 160)];
+                        fs.Seek(optionalHeaderOffset, SeekOrigin.Begin);
+                        if (fs.Read(optBuf, 0, optBuf.Length) == optBuf.Length)
+                        {
+                            ushort magic = BitConverter.ToUInt16(optBuf, 0);
+                            int certDirOffset = (magic == 0x20B) ? 144 : ((magic == 0x10B) ? 128 : -1);
+                            if (certDirOffset > 0 && certDirOffset + 8 <= optBuf.Length)
+                            {
+                                uint certFileOffset = BitConverter.ToUInt32(optBuf, certDirOffset);
+                                uint certSize = BitConverter.ToUInt32(optBuf, certDirOffset + 4);
+                                if (certFileOffset > 0 && certSize > 0)
+                                {
+                                    long certEnd = (long)certFileOffset + (long)certSize;
+                                    if (certEnd > declaredEnd) declaredEnd = certEnd;
+                                }
+                            }
+                        }
+                    }
 
                     int tableBytes = sectionCount * 40;
                     if (sectionTableOffset > length - tableBytes)
@@ -552,7 +597,7 @@ namespace HyperFetch
     public static class AppConstants
     {
         public const string AppName = "Hyperfetch";
-        public const string Version = "1.3.0";
+        public const string Version = "1.3.1";
         public const int DefaultPort = 10014;
         public const int DefaultConnections = 8;
         public const string ShowWindowEventName = "Local\\HyperFetch_ShowWindow_Event";
@@ -576,6 +621,27 @@ namespace HyperFetch
         };
     }
 
+    public static class DownloadStatus
+    {
+        public const string Queued = "Queued";
+        public const string Connecting = "Connecting";
+        public const string Downloading = "Downloading";
+        public const string Verifying = "Verifying";
+        public const string Paused = "Paused";
+        public const string Completed = "Completed";
+        public const string Error = "Error";
+    }
+
+    public static class SegmentStatus
+    {
+        public const string Waiting = "Waiting";
+        public const string Connecting = "Connecting";
+        public const string Receiving = "Receiving";
+        public const string Paused = "Paused";
+        public const string Completed = "Completed";
+        public const string Error = "Error";
+    }
+
     public class SegmentState
     {
         public int Id { get; set; }
@@ -587,22 +653,38 @@ namespace HyperFetch
 
         public SegmentState()
         {
-            Status = "Waiting";
+            Status = SegmentStatus.Waiting;
         }
 
+        [ScriptIgnore]
         public long DownloadedBytes
         {
             get { return Math.Max(0L, CurrentByte - StartByte); }
         }
 
+        [ScriptIgnore]
         public long TotalBytes
         {
             get { return EndByte >= StartByte ? (EndByte - StartByte + 1L) : 0L; }
         }
 
+        [ScriptIgnore]
         public long RemainingBytes
         {
             get { return Math.Max(0L, EndByte - CurrentByte + 1L); }
+        }
+
+        public SegmentState Clone()
+        {
+            return new SegmentState
+            {
+                Id = Id,
+                StartByte = StartByte,
+                CurrentByte = CurrentByte,
+                EndByte = EndByte,
+                Status = Status,
+                SpeedBps = SpeedBps
+            };
         }
     }
 
@@ -681,10 +763,21 @@ namespace HyperFetch
         /// <summary>Summary of post-download automation (Defender scan / archive extraction).</summary>
         public string PostActionStatus { get; set; }
 
+        /// <summary>Runtime-only flag tracking items automatically paused outside the active schedule window.</summary>
+        [ScriptIgnore]
+        public bool PausedByScheduler { get; set; }
+
+        /// <summary>Runtime-only guard ensuring post-download actions run at most once per completion.</summary>
+        [ScriptIgnore]
+        public bool PostActionsCompleted { get; set; }
+
+        /// <summary>Shared synchronization lock protecting Segments and Headers across worker, UI, and persistence threads.</summary>
+        internal readonly object SyncRoot = new object();
+
         public DownloadItem()
         {
             Id = Guid.NewGuid().ToString("N");
-            Status = "Queued";
+            Status = DownloadStatus.Queued;
             MaxConnections = 8;
             Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             Segments = new List<SegmentState>();
@@ -695,20 +788,106 @@ namespace HyperFetch
         {
             get
             {
-                if (TotalBytes <= 0) return (Status == "Completed" || Status == "Verifying") ? 100.0 : 0.0;
+                if (TotalBytes <= 0) return (Status == DownloadStatus.Completed || Status == DownloadStatus.Verifying) ? 100.0 : 0.0;
                 double pct = (double)DownloadedBytes * 100.0 / (double)TotalBytes;
                 return Math.Max(0.0, Math.Min(100.0, pct));
             }
         }
 
+        [ScriptIgnore]
         public string MetaFilePath
         {
-            get { return SavePath + ".hyperfetch.json"; }
+            get { return string.IsNullOrEmpty(SavePath) ? SavePath : (SavePath + ".hyperfetch.json"); }
         }
 
+        [ScriptIgnore]
         public string PartFilePath
         {
             get { return string.IsNullOrEmpty(SavePath) ? SavePath : (SavePath + ".hfpart"); }
+        }
+
+        /// <summary>
+        /// Builds an isolated, thread-safe deep snapshot of this DownloadItem (including Segments and Headers)
+        /// for JSON persistence or SSE/API serialization so serializers never race with worker mutations.
+        /// </summary>
+        public DownloadItem CreatePersistenceSnapshot(IDictionary<int, long> flushedBytesBySegment = null)
+        {
+            lock (SyncRoot)
+            {
+                DownloadItem snap = new DownloadItem
+                {
+                    Id = Id,
+                    Url = Url,
+                    SourceUrl = SourceUrl,
+                    FileName = FileName,
+                    SavePath = SavePath,
+                    Category = Category,
+                    TotalBytes = TotalBytes,
+                    DownloadedBytes = DownloadedBytes,
+                    SupportsRange = SupportsRange,
+                    Status = Status,
+                    ErrorMessage = ErrorMessage,
+                    SpeedBps = SpeedBps,
+                    MaxConnections = MaxConnections,
+                    AddedAt = AddedAt,
+                    CompletedAt = CompletedAt,
+                    ActiveSeconds = ActiveSeconds,
+                    ExpectedHash = ExpectedHash,
+                    ExpectedHashSource = ExpectedHashSource,
+                    Sha256 = Sha256,
+                    ETag = ETag,
+                    LastModified = LastModified,
+                    RestartReason = RestartReason,
+                    AdaptiveConnections = AdaptiveConnections,
+                    ServerIp = ServerIp,
+                    ServerLocation = ServerLocation,
+                    LatencyMs = LatencyMs,
+                    UsePartFile = UsePartFile,
+                    SpeedLimitKbps = SpeedLimitKbps,
+                    Priority = Priority,
+                    ResolverName = ResolverName,
+                    IsHlsStream = IsHlsStream,
+                    PostActionStatus = PostActionStatus,
+                    Headers = Headers != null
+                        ? new Dictionary<string, string>(Headers, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                    Segments = new List<SegmentState>(Segments != null ? Segments.Count : 0)
+                };
+
+                if (Segments != null && Segments.Count > 0)
+                {
+                    long sum = 0;
+                    for (int i = 0; i < Segments.Count; i++)
+                    {
+                        SegmentState s = Segments[i];
+                        if (s == null) continue;
+                        long current = s.CurrentByte;
+                        if (flushedBytesBySegment != null)
+                        {
+                            long flushedPos;
+                            if (flushedBytesBySegment.TryGetValue(s.Id, out flushedPos))
+                                current = Math.Max(s.StartByte, Math.Min(s.CurrentByte, flushedPos));
+                        }
+                        if (s.EndByte >= s.StartByte && current > s.EndByte + 1)
+                            current = s.EndByte + 1;
+                        sum += Math.Max(0L, current - s.StartByte);
+                        snap.Segments.Add(new SegmentState
+                        {
+                            Id = s.Id,
+                            StartByte = s.StartByte,
+                            CurrentByte = current,
+                            EndByte = s.EndByte,
+                            Status = s.Status,
+                            SpeedBps = s.SpeedBps
+                        });
+                    }
+                    if (flushedBytesBySegment != null)
+                    {
+                        snap.DownloadedBytes = sum;
+                    }
+                }
+                return snap;
+            }
         }
     }
 
@@ -1051,18 +1230,50 @@ namespace HyperFetch
             return (sec / 3600) + " hr " + ((sec % 3600) / 60) + " min";
         }
 
+        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
+
         public static string SanitizeFileName(string name)
         {
             if (string.IsNullOrWhiteSpace(name)) return "download.bin";
-            if (name.IndexOfAny(InvalidFileNameChars) >= 0)
+
+            StringBuilder sb = new StringBuilder(name.Length);
+            for (int i = 0; i < name.Length; i++)
             {
-                foreach (char c in InvalidFileNameChars)
-                {
-                    name = name.Replace(c, '_');
-                }
+                char c = name[i];
+                if (c < 32 || Array.IndexOf(InvalidFileNameChars, c) >= 0)
+                    sb.Append('_');
+                else
+                    sb.Append(c);
             }
-            name = name.Trim();
-            return string.IsNullOrEmpty(name) ? "download.bin" : name;
+
+            string clean = sb.ToString().Trim().TrimEnd('.', ' ');
+            if (string.IsNullOrEmpty(clean) || clean == "." || clean == "..")
+                return "download.bin";
+
+            string stem = Path.GetFileNameWithoutExtension(clean);
+            string ext = Path.GetExtension(clean) ?? "";
+            if (!string.IsNullOrEmpty(stem) && ReservedDeviceNames.Contains(stem))
+            {
+                stem = "_" + stem;
+                clean = stem + ext;
+            }
+
+            if (clean.Length > 160)
+            {
+                if (ext.Length > 24) ext = ext.Substring(0, 24);
+                int maxStem = Math.Max(1, 160 - ext.Length);
+                if (stem.Length > maxStem)
+                    stem = stem.Substring(0, maxStem).TrimEnd('.', ' ');
+                if (string.IsNullOrEmpty(stem)) stem = "download";
+                clean = stem + ext;
+            }
+
+            return string.IsNullOrEmpty(clean) ? "download.bin" : clean;
         }
     }
 
@@ -1101,6 +1312,43 @@ namespace HyperFetch
             return ser;
         }
 
+        private static bool WriteTextAtomic(string targetPath, string content, int maxAttempts = 3)
+        {
+            if (string.IsNullOrEmpty(targetPath)) return false;
+            string dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                try { Directory.CreateDirectory(dir); } catch { }
+            }
+            string tmp = targetPath + ".tmp";
+
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try
+                {
+                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (StreamWriter writer = new StreamWriter(fs, Utf8NoBom))
+                    {
+                        writer.Write(content ?? "");
+                        writer.Flush();
+                        fs.Flush(true);
+                    }
+
+                    if (File.Exists(targetPath))
+                        File.Delete(targetPath);
+                    File.Move(tmp, targetPath);
+                    return true;
+                }
+                catch
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    if (attempt + 1 < maxAttempts)
+                        System.Threading.Thread.Sleep(25 * (attempt + 1));
+                }
+            }
+            return false;
+        }
+
         public static string GenerateRandomToken()
         {
             byte[] buf = new byte[16];
@@ -1115,10 +1363,12 @@ namespace HyperFetch
         {
             lock (SyncRoot)
             {
+                bool existedOnDisk = false;
                 try
                 {
                     if (File.Exists(ConfigFilePath))
                     {
+                        existedOnDisk = true;
                         string json = File.ReadAllText(ConfigFilePath);
                         AppConfig cfg = CreateSerializer().Deserialize<AppConfig>(json);
                         if (cfg != null)
@@ -1130,6 +1380,11 @@ namespace HyperFetch
                             cfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads <= 0
                                 ? 3
                                 : Math.Max(1, Math.Min(16, cfg.MaxConcurrentDownloads));
+                            if (cfg.ServerPort <= 0 || cfg.ServerPort > 65535)
+                            {
+                                cfg.ServerPort = AppConstants.DefaultPort;
+                                dirty = true;
+                            }
                             if (json.IndexOf("\"UseTempPartFile\"", StringComparison.OrdinalIgnoreCase) < 0)
                             {
                                 cfg.UseTempPartFile = true;
@@ -1159,6 +1414,12 @@ namespace HyperFetch
                     }
                 }
                 catch { }
+
+                if (existedOnDisk)
+                {
+                    try { File.Copy(ConfigFilePath, ConfigFilePath + ".corrupt", true); } catch { }
+                }
+
                 AppConfig def = new AppConfig();
                 def.BridgeAuthToken = GenerateRandomToken();
                 SaveConfig(def);
@@ -1168,18 +1429,98 @@ namespace HyperFetch
 
         public static void SaveConfig(AppConfig config)
         {
+            if (config == null) return;
             lock (SyncRoot)
             {
                 try
                 {
-                    string tmp = ConfigFilePath + ".tmp";
                     string json = CreateSerializer().Serialize(config);
-                    File.WriteAllText(tmp, json);
-                    if (File.Exists(ConfigFilePath))
-                        File.Delete(ConfigFilePath);
-                    File.Move(tmp, ConfigFilePath);
+                    WriteTextAtomic(ConfigFilePath, json);
                 }
                 catch { }
+            }
+        }
+
+        private static void NormalizeDeserializedItem(DownloadItem item)
+        {
+            if (item == null) return;
+            if (string.IsNullOrWhiteSpace(item.Id))
+                item.Id = Guid.NewGuid().ToString("N");
+            item.Headers = item.Headers != null
+                ? new Dictionary<string, string>(item.Headers, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            List<SegmentState> cleanSegs = new List<SegmentState>();
+            if (item.Segments != null)
+            {
+                for (int i = 0; i < item.Segments.Count; i++)
+                {
+                    if (item.Segments[i] != null)
+                        cleanSegs.Add(item.Segments[i]);
+                }
+            }
+            item.Segments = cleanSegs;
+
+            if (string.IsNullOrWhiteSpace(item.Category))
+                item.Category = FormatUtils.GetCategory(item.FileName);
+            if (item.MaxConnections <= 0)
+                item.MaxConnections = AppConstants.DefaultConnections;
+        }
+
+        public static bool TryHydrateFromSidecarMeta(DownloadItem item)
+        {
+            if (item == null || string.IsNullOrEmpty(item.SavePath)) return false;
+            if (item.Status == DownloadStatus.Completed) return false;
+
+            string metaPath = item.MetaFilePath;
+            if (string.IsNullOrEmpty(metaPath) || !File.Exists(metaPath)) return false;
+
+            try
+            {
+                string metaJson = File.ReadAllText(metaPath);
+                DownloadItem meta = CreateSerializer().Deserialize<DownloadItem>(metaJson);
+                if (meta == null) return false;
+                NormalizeDeserializedItem(meta);
+
+                bool sameItem =
+                    (!string.IsNullOrEmpty(meta.Id) && string.Equals(meta.Id, item.Id, StringComparison.Ordinal)) ||
+                    (!string.IsNullOrEmpty(meta.Url) && string.Equals(meta.Url, item.Url, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(meta.SourceUrl) && !string.IsNullOrEmpty(item.SourceUrl) &&
+                     string.Equals(meta.SourceUrl, item.SourceUrl, StringComparison.OrdinalIgnoreCase));
+                if (!sameItem) return false;
+
+                bool metaHasBetterProgress =
+                    meta.DownloadedBytes > item.DownloadedBytes ||
+                    (item.Segments.Count == 0 && meta.Segments.Count > 0);
+                if (!metaHasBetterProgress) return false;
+
+                lock (item.SyncRoot)
+                {
+                    if (meta.TotalBytes > 0) item.TotalBytes = meta.TotalBytes;
+                    item.DownloadedBytes = meta.DownloadedBytes;
+                    item.SupportsRange = meta.SupportsRange;
+                    item.UsePartFile = meta.UsePartFile;
+                    if (!string.IsNullOrEmpty(meta.ETag)) item.ETag = meta.ETag;
+                    if (!string.IsNullOrEmpty(meta.LastModified)) item.LastModified = meta.LastModified;
+                    if (!string.IsNullOrEmpty(meta.ExpectedHash) && string.IsNullOrEmpty(item.ExpectedHash))
+                    {
+                        item.ExpectedHash = meta.ExpectedHash;
+                        item.ExpectedHashSource = meta.ExpectedHashSource;
+                    }
+                    if (meta.Segments.Count > 0)
+                    {
+                        item.Segments = meta.Segments;
+                    }
+                    if (item.Status == DownloadStatus.Queued && item.DownloadedBytes > 0)
+                    {
+                        item.Status = DownloadStatus.Paused;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -1192,25 +1533,36 @@ namespace HyperFetch
                     if (File.Exists(DownloadsFilePath))
                     {
                         string json = File.ReadAllText(DownloadsFilePath);
-                        List<DownloadItem> list = CreateSerializer().Deserialize<List<DownloadItem>>(json);
-                        if (list != null)
+                        List<DownloadItem> rawList = CreateSerializer().Deserialize<List<DownloadItem>>(json);
+                        if (rawList != null)
                         {
-                            foreach (DownloadItem item in list)
+                            List<DownloadItem> list = new List<DownloadItem>(rawList.Count);
+                            for (int i = 0; i < rawList.Count; i++)
                             {
-                                if (item.Status == "Downloading" || item.Status == "Connecting" || item.Status == "Verifying")
+                                DownloadItem item = rawList[i];
+                                if (item == null) continue;
+                                NormalizeDeserializedItem(item);
+                                TryHydrateFromSidecarMeta(item);
+
+                                if (item.Status == DownloadStatus.Downloading ||
+                                    item.Status == DownloadStatus.Connecting ||
+                                    item.Status == DownloadStatus.Verifying)
                                 {
-                                    item.Status = "Paused";
-                                    item.SpeedBps = 0;
-                                    if (item.Segments != null)
+                                    item.Status = DownloadStatus.Paused;
+                                }
+                                item.SpeedBps = 0;
+                                if (item.Segments != null)
+                                {
+                                    for (int s = 0; s < item.Segments.Count; s++)
                                     {
-                                        foreach (SegmentState seg in item.Segments)
-                                        {
-                                            if (seg.Status == "Receiving" || seg.Status == "Connecting")
-                                                seg.Status = "Paused";
-                                            seg.SpeedBps = 0;
-                                        }
+                                        SegmentState seg = item.Segments[s];
+                                        if (seg == null) continue;
+                                        if (seg.Status == SegmentStatus.Receiving || seg.Status == SegmentStatus.Connecting)
+                                            seg.Status = SegmentStatus.Paused;
+                                        seg.SpeedBps = 0;
                                     }
                                 }
+                                list.Add(item);
                             }
                             return list;
                         }
@@ -1223,16 +1575,20 @@ namespace HyperFetch
 
         public static void SaveDownloads(List<DownloadItem> items)
         {
+            if (items == null) return;
+            List<DownloadItem> snapshots = new List<DownloadItem>(items.Count);
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (items[i] != null)
+                    snapshots.Add(items[i].CreatePersistenceSnapshot());
+            }
+
             lock (SyncRoot)
             {
                 try
                 {
-                    string tmp = DownloadsFilePath + ".tmp";
-                    string json = CreateSerializer().Serialize(items);
-                    File.WriteAllText(tmp, json);
-                    if (File.Exists(DownloadsFilePath))
-                        File.Delete(DownloadsFilePath);
-                    File.Move(tmp, DownloadsFilePath);
+                    string json = CreateSerializer().Serialize(snapshots);
+                    WriteTextAtomic(DownloadsFilePath, json);
                 }
                 catch { }
             }
@@ -1247,33 +1603,16 @@ namespace HyperFetch
         {
             if (item == null || string.IsNullOrEmpty(item.SavePath)) return;
 
-            string target = item.MetaFilePath;
-            string tmp = target + ".tmp";
+            DownloadItem snapshot = item.CreatePersistenceSnapshot();
+            string target = snapshot.MetaFilePath;
+            if (string.IsNullOrEmpty(target)) return;
 
-            for (int attempt = 0; attempt < 3; attempt++)
+            try
             {
-                try
-                {
-                    string json = CreateSerializer().Serialize(item);
-                    using (FileStream fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
-                    using (StreamWriter writer = new StreamWriter(fs, Utf8NoBom))
-                    {
-                        writer.Write(json);
-                        writer.Flush();
-                        fs.Flush(true);
-                    }
-
-                    if (File.Exists(target)) File.Delete(target);
-                    File.Move(tmp, target);
-                    return;
-                }
-                catch
-                {
-                    // A reader (or antivirus) holding the file: back off briefly and retry.
-                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-                    System.Threading.Thread.Sleep(30 * (attempt + 1));
-                }
+                string json = CreateSerializer().Serialize(snapshot);
+                WriteTextAtomic(target, json, 3);
             }
+            catch { }
         }
 
         public static void DeleteItemMeta(DownloadItem item)

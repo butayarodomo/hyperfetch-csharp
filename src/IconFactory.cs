@@ -723,6 +723,8 @@ namespace HyperFetch
                         }
                         case "cat-other":
                         case "General":
+                        case "Other":
+                        default:
                         {
                             RectangleF pg = new RectangleF(13f, 9f, 38f, 46f);
                             using (GraphicsPath pp = DarkTheme.CreateRoundRect(pg, 6f))

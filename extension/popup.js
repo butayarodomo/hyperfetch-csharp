@@ -56,11 +56,25 @@ document.addEventListener("DOMContentLoaded", () => {
     return { res: null, swError: lastErr };
   }
 
+  function getStoredServerUrl() {
+    return new Promise((resolve) => {
+      try {
+        chrome.storage.local.get({ serverUrl: "http://127.0.0.1:10014" }, (items) => {
+          void chrome.runtime.lastError;
+          resolve((items && items.serverUrl) ? items.serverUrl : "http://127.0.0.1:10014");
+        });
+      } catch {
+        resolve("http://127.0.0.1:10014");
+      }
+    });
+  }
+
   async function probeDirectHttpPing() {
     try {
+      const baseUrl = await getStoredServerUrl();
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 1400);
-      const r = await fetch("http://127.0.0.1:10014/api/ping", {
+      const r = await fetch(`${baseUrl}/api/ping`, {
         method: "GET",
         cache: "no-store",
         signal: controller.signal

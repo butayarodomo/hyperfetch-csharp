@@ -108,6 +108,37 @@ function isBypassedUrl(url, altUrl) {
   return false;
 }
 
+function persistTabMediaSession() {
+  try {
+    if (!chrome.storage || !chrome.storage.session) return;
+    const obj = {};
+    for (const [k, v] of tabMediaMap.entries()) {
+      obj[String(k)] = v;
+    }
+    chrome.storage.session.set({ hfTabMediaMap: obj }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {}
+}
+
+function restoreTabMediaSession() {
+  try {
+    if (!chrome.storage || !chrome.storage.session) return;
+    chrome.storage.session.get({ hfTabMediaMap: null }, (res) => {
+      void chrome.runtime.lastError;
+      if (!res || !res.hfTabMediaMap || typeof res.hfTabMediaMap !== "object") return;
+      for (const [k, list] of Object.entries(res.hfTabMediaMap)) {
+        const tabId = Number(k);
+        if (!Number.isNaN(tabId) && tabId >= 0 && Array.isArray(list) && !tabMediaMap.has(tabId)) {
+          tabMediaMap.set(tabId, list);
+        }
+      }
+    });
+  } catch {}
+}
+
+restoreTabMediaSession();
+
 function updateTabBadge(tabId) {
   if (typeof tabId !== "number" || tabId < 0) return;
   try {
@@ -125,12 +156,12 @@ function updateTabBadge(tabId) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabMediaMap.delete(tabId);
+  if (tabMediaMap.delete(tabId)) persistTabMediaSession();
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo && changeInfo.url) {
-    tabMediaMap.delete(tabId);
+    if (tabMediaMap.delete(tabId)) persistTabMediaSession();
     updateTabBadge(tabId);
   }
 });
@@ -183,6 +214,7 @@ chrome.webRequest.onResponseStarted.addListener(
       size,
       ts: Date.now()
     });
+    persistTabMediaSession();
     updateTabBadge(details.tabId);
   },
   { urls: ["<all_urls>"] },
@@ -213,6 +245,14 @@ function cleanupHeaderCache(now) {
     requestHeaderCache.delete(oldestKey);
   }
 }
+
+const SEND_HEADER_OPTS = (
+  chrome.webRequest &&
+  chrome.webRequest.OnBeforeSendHeadersOptions &&
+  chrome.webRequest.OnBeforeSendHeadersOptions.EXTRA_HEADERS
+)
+  ? ["requestHeaders", "extraHeaders"]
+  : ["requestHeaders"];
 
 chrome.webRequest.onBeforeSendHeaders.addListener(
   (details) => {
@@ -247,7 +287,7 @@ chrome.webRequest.onBeforeSendHeaders.addListener(
     }
   },
   { urls: ["<all_urls>"] },
-  ["requestHeaders", "extraHeaders"]
+  SEND_HEADER_OPTS
 );
 
 function parsePatternList(value, fallback) {
@@ -343,13 +383,21 @@ async function syncServerSettings(force = false) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 2000);
     try {
-      const resp = await fetch(`${serverUrl}/api/status`, {
+      let resp = await fetch(`${serverUrl}/api/status`, {
         cache: "no-store",
         headers: buildAuthHeaders({}, settings.authToken),
         signal: ctrl.signal
       });
       if (resp.status === 401) {
-        await refreshTokenFromNativeHost();
+        const refreshed = await refreshTokenFromNativeHost();
+        if (refreshed && refreshed.authToken) {
+          const nextUrl = refreshed.serverUrl || serverUrl;
+          resp = await fetch(`${nextUrl}/api/status`, {
+            cache: "no-store",
+            headers: buildAuthHeaders({}, refreshed.authToken),
+            signal: ctrl.signal
+          });
+        }
       }
       if (!resp.ok) {
         lastSyncError = `HTTP ${resp.status}`;
@@ -672,18 +720,37 @@ async function sendViaLocalHttp(payload, serverUrl, authToken) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 2000);
   try {
-    const resp = await fetch(`${serverUrl}/api/downloads`, {
+    let resp = await fetch(`${serverUrl}/api/downloads`, {
       method: "POST",
       cache: "no-store",
       headers: buildAuthHeaders({ "Content-Type": "application/json" }, authToken),
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
-    if (!resp.ok) return false;
+    if (resp.status === 401) {
+      const refreshed = await refreshTokenFromNativeHost();
+      if (refreshed && refreshed.authToken) {
+        const nextUrl = refreshed.serverUrl || serverUrl;
+        resp = await fetch(`${nextUrl}/api/downloads`, {
+          method: "POST",
+          cache: "no-store",
+          headers: buildAuthHeaders({ "Content-Type": "application/json" }, refreshed.authToken),
+          body: JSON.stringify(payload),
+          signal: ctrl.signal
+        });
+      }
+    }
+    if (resp.status === 400) {
+      const errJson = await resp.json().catch(() => null);
+      if (errJson && typeof errJson.error === "string" && errJson.error.toLowerCase().includes("excluded")) {
+        return { ok: false, excluded: true };
+      }
+    }
+    if (!resp.ok) return { ok: false, excluded: false };
     const data = await resp.json();
-    return Boolean(data && data.ok);
+    return { ok: Boolean(data && data.ok), excluded: false };
   } catch {
-    return false;
+    return { ok: false, excluded: false };
   } finally {
     clearTimeout(timer);
   }
@@ -691,8 +758,9 @@ async function sendViaLocalHttp(payload, serverUrl, authToken) {
 
 async function dispatchToHyperFetch(payload) {
   const settings = await getSettings();
-  const httpOk = await sendViaLocalHttp(payload, settings.serverUrl || LOCAL_HTTP_ENDPOINT, settings.authToken);
-  if (httpOk) return { ok: true, transport: "http" };
+  const httpRes = await sendViaLocalHttp(payload, settings.serverUrl || LOCAL_HTTP_ENDPOINT, settings.authToken);
+  if (httpRes.ok) return { ok: true, transport: "http" };
+  if (httpRes.excluded) return { ok: false, transport: "http", excluded: true, error: "Excluded domain (downloaded in browser)." };
 
   const nativeOk = await sendViaNativeHost(payload);
   if (nativeOk) {
@@ -709,13 +777,26 @@ async function dispatchBatchToHyperFetch(batchPayload) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 3000);
   try {
-    const resp = await fetch(`${serverUrl}/api/batch`, {
+    let resp = await fetch(`${serverUrl}/api/batch`, {
       method: "POST",
       cache: "no-store",
       headers: buildAuthHeaders({ "Content-Type": "application/json" }, settings.authToken),
       body: JSON.stringify(batchPayload),
       signal: ctrl.signal
     });
+    if (resp.status === 401) {
+      const refreshed = await refreshTokenFromNativeHost();
+      if (refreshed && refreshed.authToken) {
+        const nextUrl = refreshed.serverUrl || serverUrl;
+        resp = await fetch(`${nextUrl}/api/batch`, {
+          method: "POST",
+          cache: "no-store",
+          headers: buildAuthHeaders({ "Content-Type": "application/json" }, refreshed.authToken),
+          body: JSON.stringify(batchPayload),
+          signal: ctrl.signal
+        });
+      }
+    }
     clearTimeout(timer);
     if (resp.ok) {
       const d = await resp.json();
@@ -756,108 +837,115 @@ async function buildCapturePayload(url, fileName, referrer, fileSize, altUrl) {
   };
 }
 
-chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
-  let suggested = false;
-  let safetyTimer = null;
-  function safeSuggest(arg) {
-    if (safetyTimer) {
-      clearTimeout(safetyTimer);
-      safetyTimer = null;
+async function handleBrowserDownloadIntercept(downloadItem, safeSuggest, clearSafetyTimer) {
+  try {
+    if (!downloadItem || !downloadItem.url) {
+      safeSuggest();
+      return;
     }
-    if (suggested) return;
-    suggested = true;
-    try {
-      suggest(arg);
-    } catch {}
-  }
+    const primaryUrl = downloadItem.finalUrl || downloadItem.url;
+    const altUrl = downloadItem.finalUrl && downloadItem.url && downloadItem.finalUrl !== downloadItem.url
+      ? downloadItem.url
+      : "";
+    if (!primaryUrl.startsWith("http://") && !primaryUrl.startsWith("https://")) {
+      safeSuggest();
+      return;
+    }
+    if (capturedDownloadIds.has(downloadItem.id)) {
+      safeSuggest();
+      return;
+    }
 
-  safetyTimer = setTimeout(() => safeSuggest(), 4800);
+    if (lastSyncAttemptAt === 0) {
+      await Promise.race([
+        syncServerSettings(false),
+        new Promise((r) => setTimeout(r, 400))
+      ]);
+    } else {
+      void syncServerSettings(false);
+    }
 
-  (async () => {
-    try {
-      if (!downloadItem || !downloadItem.url) {
-        safeSuggest();
-        return;
-      }
-      const primaryUrl = downloadItem.finalUrl || downloadItem.url;
-      const altUrl = downloadItem.finalUrl && downloadItem.url && downloadItem.finalUrl !== downloadItem.url
-        ? downloadItem.url
-        : "";
-      if (!primaryUrl.startsWith("http://") && !primaryUrl.startsWith("https://")) {
-        safeSuggest();
-        return;
-      }
-      if (capturedDownloadIds.has(downloadItem.id)) {
-        safeSuggest();
-        return;
-      }
+    const settings = await getSettings();
+    if (!settings.enabled) {
+      safeSuggest();
+      return;
+    }
 
-      if (lastSyncAttemptAt === 0) {
-        await Promise.race([
-          syncServerSettings(false),
-          new Promise((r) => setTimeout(r, 400))
-        ]);
-      } else {
-        void syncServerSettings(false);
-      }
+    if (isBypassedUrl(primaryUrl, altUrl)) {
+      safeSuggest();
+      return;
+    }
 
-      const settings = await getSettings();
-      if (!settings.enabled) {
-        safeSuggest();
-        return;
-      }
+    if (isExcludedUrl(primaryUrl, settings.excludedHosts)) {
+      safeSuggest();
+      return;
+    }
 
-      if (isBypassedUrl(primaryUrl, altUrl)) {
-        safeSuggest();
-        return;
-      }
+    const candidateName = downloadItem.filename || "";
+    if (!shouldCaptureDownload(downloadItem, primaryUrl, altUrl, settings.extensions || DEFAULT_EXTENSIONS)) {
+      safeSuggest();
+      return;
+    }
 
-      if (isExcludedUrl(primaryUrl, settings.excludedHosts)) {
-        safeSuggest();
-        return;
-      }
+    rememberCapturedDownloadId(downloadItem.id);
+    const payload = await buildCapturePayload(
+      primaryUrl,
+      candidateName ? candidateName.split(/[\\/]/).pop() : "",
+      downloadItem.referrer || "",
+      downloadItem.totalBytes || 0,
+      altUrl
+    );
 
-      const candidateName = downloadItem.filename || "";
-      if (!shouldCaptureDownload(downloadItem, primaryUrl, altUrl, settings.extensions || DEFAULT_EXTENSIONS)) {
-        safeSuggest();
-        return;
-      }
-
-      rememberCapturedDownloadId(downloadItem.id);
-      const payload = await buildCapturePayload(
-        primaryUrl,
-        candidateName ? candidateName.split(/[\\/]/).pop() : "",
-        downloadItem.referrer || "",
-        downloadItem.totalBytes || 0,
-        altUrl
-      );
-
-      const res = await dispatchToHyperFetch(payload);
-      if (res.ok) {
-        if (safetyTimer) {
-          clearTimeout(safetyTimer);
-          safetyTimer = null;
+    const res = await dispatchToHyperFetch(payload);
+    if (res.ok) {
+      clearSafetyTimer();
+      chrome.downloads.cancel(downloadItem.id, () => {
+        if (chrome.runtime.lastError) {
+          capturedDownloadIds.delete(downloadItem.id);
+          safeSuggest();
+          return;
         }
-        chrome.downloads.cancel(downloadItem.id, () => {
-          if (chrome.runtime.lastError) {
-            capturedDownloadIds.delete(downloadItem.id);
-            safeSuggest();
-            return;
-          }
-          chrome.downloads.erase({ id: downloadItem.id }, () => {
-            void chrome.runtime.lastError;
-          });
+        chrome.downloads.erase({ id: downloadItem.id }, () => {
+          void chrome.runtime.lastError;
         });
-      } else {
-        capturedDownloadIds.delete(downloadItem.id);
-        safeSuggest();
-      }
-    } catch {
+      });
+    } else {
+      capturedDownloadIds.delete(downloadItem.id);
       safeSuggest();
     }
-  })();
-  return true;
-});
+  } catch {
+    safeSuggest();
+  }
+}
+
+if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    let suggested = false;
+    let safetyTimer = null;
+    function clearSafetyTimer() {
+      if (safetyTimer) {
+        clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+    }
+    function safeSuggest(arg) {
+      clearSafetyTimer();
+      if (suggested) return;
+      suggested = true;
+      try {
+        suggest(arg);
+      } catch {}
+    }
+
+    safetyTimer = setTimeout(() => safeSuggest(), 4800);
+    void handleBrowserDownloadIntercept(downloadItem, safeSuggest, clearSafetyTimer);
+    return true;
+  });
+} else if (chrome.downloads && chrome.downloads.onCreated) {
+  chrome.downloads.onCreated.addListener((downloadItem) => {
+    void handleBrowserDownloadIntercept(downloadItem, () => {}, () => {});
+  });
+}
 
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -1109,12 +1197,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const settings = await getSettings();
         const serverUrl = settings.serverUrl || LOCAL_HTTP_ENDPOINT;
-        const resp = await fetch(`${serverUrl}/api/action`, {
+        let resp = await fetch(`${serverUrl}/api/action`, {
           method: "POST",
           cache: "no-store",
           headers: buildAuthHeaders({ "Content-Type": "application/json" }, settings.authToken),
           body: JSON.stringify({ id: msg.id, action: msg.act })
         });
+        if (resp.status === 401) {
+          const refreshed = await refreshTokenFromNativeHost();
+          if (refreshed && refreshed.authToken) {
+            const nextUrl = refreshed.serverUrl || serverUrl;
+            resp = await fetch(`${nextUrl}/api/action`, {
+              method: "POST",
+              cache: "no-store",
+              headers: buildAuthHeaders({ "Content-Type": "application/json" }, refreshed.authToken),
+              body: JSON.stringify({ id: msg.id, action: msg.act })
+            });
+          }
+        }
         sendResponse({ ok: resp.ok });
       } catch {
         sendResponse({ ok: false });

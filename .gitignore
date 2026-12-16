@@ -4,6 +4,7 @@
 *.zip
 *.log
 HyperFetchHost.json
+HyperFetchHost_firefox.json
 config.json
 downloads.json
 tests/*.bin

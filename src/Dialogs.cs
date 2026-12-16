@@ -13,9 +13,6 @@ namespace HyperFetch
         public string SelectedSaveDir { get; private set; }
         public bool RequestedBatchDialog { get; private set; }
 
-        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
-
         public AddDownloadDialog() : this(AppConstants.DefaultConnections, null)
         {
         }
@@ -49,10 +46,7 @@ namespace HyperFetch
             // Row 1: Full-width URL box + Paste button
             TextBox txtUrl;
             RoundedCardPanel boxUrl = DarkTheme.CreateRoundedTextBox(18, 18, 496, 36, false, out txtUrl);
-            txtUrl.HandleCreated += (s, e) =>
-            {
-                try { SendMessage(txtUrl.Handle, 0x1501, (IntPtr)1, "https://example.com/file.zip"); } catch { }
-            };
+            DarkTheme.SetCueBanner(txtUrl, "https://example.com/file.zip");
 
             RoundedButton btnPaste = new RoundedButton();
             btnPaste.Text = "";
@@ -90,17 +84,14 @@ namespace HyperFetch
             lblReadyTick.Size = new Size(136, 16);
             lblReadyTick.TextAlign = ContentAlignment.MiddleCenter;
             lblReadyTick.Font = DarkTheme.Ui(8F, FontStyle.Bold);
-            lblReadyTick.ForeColor = DarkTheme.AccentSuccess;
+            lblReadyTick.ForeColor = DarkTheme.TextMuted;
             lblReadyTick.BackColor = DarkTheme.BgSurface;
-            lblReadyTick.Text = "✓ Ready";
+            lblReadyTick.Text = "Paste URL";
 
             // Row 3: File name box (left) + Refresh & Connections buttons (right)
             TextBox txtName;
             RoundedCardPanel boxName = DarkTheme.CreateRoundedTextBox(18, 114, 392, 36, false, out txtName);
-            txtName.HandleCreated += (s, e) =>
-            {
-                try { SendMessage(txtName.Handle, 0x1501, (IntPtr)1, "File name (auto-detected from URL)"); } catch { }
-            };
+            DarkTheme.SetCueBanner(txtName, "File name (auto-detected from URL)");
 
             RoundedButton btnRefreshName = new RoundedButton();
             btnRefreshName.Text = "";
@@ -131,21 +122,15 @@ namespace HyperFetch
             Label lHash = DarkTheme.CreateKeyLabel("Expected hash", 18, 208, 124);
             TextBox txtHash;
             RoundedCardPanel boxHash = DarkTheme.CreateRoundedTextBox(148, 202, 414, 32, false, out txtHash);
-            txtHash.HandleCreated += (s, e) =>
-            {
-                try { SendMessage(txtHash.Handle, 0x1501, (IntPtr)1, "sha256:... or md5:... (optional)"); } catch { }
-            };
+            DarkTheme.SetCueBanner(txtHash, "sha256:... or md5:... (optional)");
 
             btnBrowse.Click += (s, e) =>
             {
                 try
                 {
-                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
-                    {
-                        fbd.SelectedPath = Directory.Exists(txtFolder.Text) ? txtFolder.Text : defFolder;
-                        if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                            txtFolder.Text = fbd.SelectedPath;
-                    }
+                    string picked = DarkTheme.BrowseForFolder(this, Directory.Exists(txtFolder.Text) ? txtFolder.Text : defFolder, "Select destination folder");
+                    if (!string.IsNullOrEmpty(picked))
+                        txtFolder.Text = picked;
                 }
                 catch { }
             };
@@ -153,11 +138,14 @@ namespace HyperFetch
             Action syncFromUrl = () =>
             {
                 string u = (txtUrl.Text ?? "").Trim();
+                bool validHttp = false;
                 if (!string.IsNullOrEmpty(u))
                 {
                     Uri parsedUri;
-                    if (Uri.TryCreate(u, UriKind.Absolute, out parsedUri))
+                    if (Uri.TryCreate(u, UriKind.Absolute, out parsedUri) &&
+                        (parsedUri.Scheme == Uri.UriSchemeHttp || parsedUri.Scheme == Uri.UriSchemeHttps))
                     {
+                        validHttp = true;
                         string extracted = DownloadRunner.ExtractFileNameFromUri(parsedUri);
                         if (!string.IsNullOrEmpty(extracted) && string.IsNullOrWhiteSpace(txtName.Text))
                         {
@@ -165,9 +153,24 @@ namespace HyperFetch
                         }
                     }
                 }
+                if (string.IsNullOrEmpty(u))
+                {
+                    lblReadyTick.Text = "Paste URL";
+                    lblReadyTick.ForeColor = DarkTheme.TextMuted;
+                }
+                else if (validHttp)
+                {
+                    lblReadyTick.Text = "✓ Ready";
+                    lblReadyTick.ForeColor = DarkTheme.TextAccentSuccess;
+                }
+                else
+                {
+                    lblReadyTick.Text = "Invalid URL";
+                    lblReadyTick.ForeColor = DarkTheme.TextAccentWarn;
+                }
                 string fn = !string.IsNullOrWhiteSpace(txtName.Text) ? txtName.Text.Trim() : u;
                 string cat = FormatUtils.GetCategory(fn);
-                string dispCat = cat == "Programs" ? "Apps" : (cat == "Documents" ? "Document" : cat);
+                string dispCat = cat == "General" ? "General" : DarkTheme.GetCategoryShortSubtitle(cat);
                 lblTypeBadge.Text = dispCat + "  ·  " + (int)numConn.Value + " parts";
             };
 
@@ -208,6 +211,8 @@ namespace HyperFetch
                 }
             }
             catch { }
+
+            syncFromUrl();
 
             // Bottom Row: "Add", "Download", "Batch...", and "Cancel"
             Font btnFont = DarkTheme.Ui(9.25F, FontStyle.Regular);
@@ -263,6 +268,9 @@ namespace HyperFetch
                 this.Close();
             };
 
+            this.AcceptButton = btnStart;
+            this.CancelButton = btnCancel;
+
             card.Controls.AddRange(new Control[]
             {
                 boxUrl, btnPaste,
@@ -279,6 +287,7 @@ namespace HyperFetch
     {
         public int NewSpeedLimitKbps { get; private set; }
         public string NewThemeMode { get; private set; }
+        public Action<string, string> OnQueueUpdateDownload { get; set; }
 
         private readonly BufferedPanel[] _pages = new BufferedPanel[5];
         private readonly RoundedButton[] _tabButtons = new RoundedButton[5];
@@ -310,7 +319,7 @@ namespace HyperFetch
             if (config.CategoryFolders == null) config.CategoryFolders = new System.Collections.Generic.Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             this.Text = "Settings - Hyperfetch";
-            this.Size = new Size(680, 560);
+            this.Size = new Size(760, 560);
             this.StartPosition = FormStartPosition.CenterParent;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -347,7 +356,7 @@ namespace HyperFetch
 
                 BufferedPanel page = new BufferedPanel();
                 page.Location = new Point(178, 14);
-                page.Size = new Size(446, 424);
+                page.Size = new Size(526, 424);
                 page.BackColor = DarkTheme.BgSurface;
                 page.Visible = (i == 0);
                 _pages[i] = page;
@@ -358,21 +367,18 @@ namespace HyperFetch
             BufferedPanel pGen = _pages[0];
             Label l1 = DarkTheme.CreateKeyLabel("Download folder", 6, 12, 128);
             TextBox txtDir;
-            RoundedCardPanel boxDir = DarkTheme.CreateRoundedTextBox(140, 6, 258, 32, false, out txtDir);
+            RoundedCardPanel boxDir = DarkTheme.CreateRoundedTextBox(140, 6, 338, 32, false, out txtDir);
             txtDir.Text = config.BaseDownloadDir;
-            RoundedButton btnDirBrowse = DarkTheme.CreateRoundedActionButton("...", 404, 6, 36, 32, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Bold));
+            RoundedButton btnDirBrowse = DarkTheme.CreateRoundedActionButton("...", 484, 6, 36, 32, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Bold));
             btnDirBrowse.CornerRadius = 8;
             btnDirBrowse.ShowBorder = true;
             btnDirBrowse.Click += (s, e) =>
             {
                 try
                 {
-                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
-                    {
-                        fbd.SelectedPath = Directory.Exists(txtDir.Text) ? txtDir.Text : config.BaseDownloadDir;
-                        if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                            txtDir.Text = fbd.SelectedPath;
-                    }
+                    string picked = DarkTheme.BrowseForFolder(this, Directory.Exists(txtDir.Text) ? txtDir.Text : config.BaseDownloadDir, "Select base download folder");
+                    if (!string.IsNullOrEmpty(picked))
+                        txtDir.Text = picked;
                 }
                 catch { }
             };
@@ -405,7 +411,7 @@ namespace HyperFetch
             {
                 Text = "KB/s (0 = Unlimited)",
                 Location = new Point(268, 100),
-                Size = new Size(168, 20),
+                Size = new Size(248, 20),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
             };
@@ -416,7 +422,7 @@ namespace HyperFetch
                 Text = "Dark theme",
                 Checked = !DarkTheme.IsLightMode,
                 Location = new Point(140, 142),
-                Size = new Size(120, 24),
+                Size = new Size(124, 24),
                 ForeColor = DarkTheme.TextPrimary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -424,8 +430,8 @@ namespace HyperFetch
             {
                 Text = "Light theme",
                 Checked = DarkTheme.IsLightMode,
-                Location = new Point(268, 142),
-                Size = new Size(130, 24),
+                Location = new Point(272, 142),
+                Size = new Size(136, 24),
                 ForeColor = DarkTheme.TextPrimary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -435,7 +441,7 @@ namespace HyperFetch
                 Text = "Use .hfpart temporary file until verified complete",
                 Checked = config.UseTempPartFile,
                 Location = new Point(140, 180),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -445,17 +451,17 @@ namespace HyperFetch
                 Text = "Monitor clipboard for downloadable HTTP/HTTPS URLs",
                 Checked = config.ClipboardMonitorEnabled,
                 Location = new Point(140, 210),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
 
             Label lRepo = DarkTheme.CreateKeyLabel("Update repo", 6, 254, 128);
             TextBox txtRepo;
-            RoundedCardPanel boxRepo = DarkTheme.CreateRoundedTextBox(140, 248, 182, 32, false, out txtRepo);
+            RoundedCardPanel boxRepo = DarkTheme.CreateRoundedTextBox(140, 248, 256, 32, false, out txtRepo);
             txtRepo.Text = config.UpdateRepo ?? "";
 
-            RoundedButton btnCheckUpdate = DarkTheme.CreateRoundedActionButton("Check Update", 328, 248, 112, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
+            RoundedButton btnCheckUpdate = DarkTheme.CreateRoundedActionButton("Check Update", 402, 248, 118, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
             btnCheckUpdate.CornerRadius = 8;
             btnCheckUpdate.ShowBorder = true;
 
@@ -463,16 +469,44 @@ namespace HyperFetch
             {
                 Text = "Current version: v" + AppConstants.Version,
                 Location = new Point(140, 288),
-                Size = new Size(300, 20),
+                Size = new Size(380, 20),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
+            };
+
+            UpdateCheckResult latestUpdateResult = null;
+            RoundedButton btnDownloadUpdate = DarkTheme.CreateRoundedActionButton("Download Update", 140, 316, 156, 30, DarkTheme.AccentPrimary, DarkTheme.Display(8.5F, FontStyle.Bold));
+            btnDownloadUpdate.CornerRadius = 15;
+            btnDownloadUpdate.Visible = false;
+            btnDownloadUpdate.Click += (s, e) =>
+            {
+                if (latestUpdateResult == null || !latestUpdateResult.UpdateAvailable) return;
+                if (!string.IsNullOrEmpty(latestUpdateResult.SetupDownloadUrl) && OnQueueUpdateDownload != null)
+                {
+                    OnQueueUpdateDownload(latestUpdateResult.SetupDownloadUrl, latestUpdateResult.ExpectedSha256);
+                    lblUpdateStatus.ForeColor = DarkTheme.TextAccentSuccess;
+                    lblUpdateStatus.Text = "Queued installer update v" + latestUpdateResult.LatestVersion + ".";
+                    btnDownloadUpdate.Enabled = false;
+                }
+                else
+                {
+                    string openTarget = !string.IsNullOrEmpty(latestUpdateResult.SetupDownloadUrl)
+                        ? latestUpdateResult.SetupDownloadUrl
+                        : latestUpdateResult.ReleaseNotesUrl;
+                    if (!string.IsNullOrEmpty(openTarget))
+                    {
+                        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(openTarget) { UseShellExecute = true }); } catch { }
+                    }
+                }
             };
 
             btnCheckUpdate.Click += (s, e) =>
             {
                 string repo = txtRepo.Text.Trim();
+                lblUpdateStatus.ForeColor = DarkTheme.TextMuted;
                 lblUpdateStatus.Text = "Checking GitHub releases...";
                 btnCheckUpdate.Enabled = false;
+                btnDownloadUpdate.Visible = false;
                 System.Threading.Tasks.Task.Run(() =>
                 {
                     UpdateCheckResult ures = AppUpdater.CheckLatestRelease(repo, AppConstants.Version, config);
@@ -484,19 +518,23 @@ namespace HyperFetch
                             {
                                 if (this.IsDisposed) return;
                                 btnCheckUpdate.Enabled = true;
+                                latestUpdateResult = ures;
                                 if (!string.IsNullOrEmpty(ures.Error))
                                 {
-                                    lblUpdateStatus.ForeColor = DarkTheme.AccentWarn;
+                                    lblUpdateStatus.ForeColor = DarkTheme.TextAccentWarn;
                                     lblUpdateStatus.Text = ures.Error;
                                 }
                                 else if (ures.UpdateAvailable)
                                 {
-                                    lblUpdateStatus.ForeColor = DarkTheme.AccentSuccess;
+                                    lblUpdateStatus.ForeColor = DarkTheme.TextAccentSuccess;
                                     lblUpdateStatus.Text = "Update v" + ures.LatestVersion + " available!";
+                                    btnDownloadUpdate.Text = !string.IsNullOrEmpty(ures.SetupDownloadUrl) ? "Download Update" : "Open Release Page";
+                                    btnDownloadUpdate.Enabled = true;
+                                    btnDownloadUpdate.Visible = (!string.IsNullOrEmpty(ures.SetupDownloadUrl) || !string.IsNullOrEmpty(ures.ReleaseNotesUrl));
                                 }
                                 else
                                 {
-                                    lblUpdateStatus.ForeColor = DarkTheme.AccentSuccess;
+                                    lblUpdateStatus.ForeColor = DarkTheme.TextAccentSuccess;
                                     lblUpdateStatus.Text = "Up to date (latest v" + ures.LatestVersion + ").";
                                 }
                             });
@@ -513,20 +551,20 @@ namespace HyperFetch
                 lSpeed, boxSpeed, lSpeedHint,
                 lTheme, rbDark, rbLight,
                 chkPartFile, chkClipboard,
-                lRepo, boxRepo, btnCheckUpdate, lblUpdateStatus
+                lRepo, boxRepo, btnCheckUpdate, lblUpdateStatus, btnDownloadUpdate
             });
 
             // ---- TAB 1: Network & Proxy ----
             BufferedPanel pNet = _pages[1];
             Label lProxy = DarkTheme.CreateKeyLabel("Proxy URL", 6, 12, 128);
             TextBox txtProxy;
-            RoundedCardPanel boxProxy = DarkTheme.CreateRoundedTextBox(140, 6, 300, 32, false, out txtProxy);
+            RoundedCardPanel boxProxy = DarkTheme.CreateRoundedTextBox(140, 6, 380, 32, false, out txtProxy);
             txtProxy.Text = config.ProxyUrl ?? "";
             Label lProxyHint = new BufferedLabel
             {
                 Text = "Supports http:// and socks5://user:pass@host:port",
                 Location = new Point(140, 44),
-                Size = new Size(300, 18),
+                Size = new Size(380, 18),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
             };
@@ -537,7 +575,7 @@ namespace HyperFetch
                 Text = "Gofile API only",
                 Checked = !config.ProxyForAllRequests,
                 Location = new Point(140, 72),
-                Size = new Size(134, 24),
+                Size = new Size(140, 24),
                 ForeColor = DarkTheme.TextPrimary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -545,8 +583,8 @@ namespace HyperFetch
             {
                 Text = "All HTTP requests",
                 Checked = config.ProxyForAllRequests,
-                Location = new Point(282, 72),
-                Size = new Size(158, 24),
+                Location = new Point(288, 72),
+                Size = new Size(172, 24),
                 ForeColor = DarkTheme.TextPrimary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -556,19 +594,19 @@ namespace HyperFetch
                 Text = "Use Windows system proxy when no custom proxy applies",
                 Checked = config.UseSystemProxy,
                 Location = new Point(140, 108),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
 
             Label lGofileToken = DarkTheme.CreateKeyLabel("Gofile token", 6, 152, 128);
             TextBox txtGofileToken;
-            RoundedCardPanel boxGofileToken = DarkTheme.CreateRoundedTextBox(140, 146, 300, 32, false, out txtGofileToken);
+            RoundedCardPanel boxGofileToken = DarkTheme.CreateRoundedTextBox(140, 146, 380, 32, false, out txtGofileToken);
             txtGofileToken.Text = config.GofileToken ?? "";
 
             Label lGofileSalt = DarkTheme.CreateKeyLabel("Gofile wt salt", 6, 196, 128);
             TextBox txtGofileSalt;
-            RoundedCardPanel boxGofileSalt = DarkTheme.CreateRoundedTextBox(140, 190, 300, 32, false, out txtGofileSalt);
+            RoundedCardPanel boxGofileSalt = DarkTheme.CreateRoundedTextBox(140, 190, 380, 32, false, out txtGofileSalt);
             txtGofileSalt.Text = string.IsNullOrWhiteSpace(config.GofileWtSalt) ? Gofile.DefaultWtSalt : config.GofileWtSalt;
 
             Label lRules = DarkTheme.CreateKeyLabel("Per-host rules", 6, 244, 128);
@@ -576,11 +614,11 @@ namespace HyperFetch
             {
                 Text = config.HostRules.Count + " rule(s) configured",
                 Location = new Point(140, 244),
-                Size = new Size(156, 20),
+                Size = new Size(228, 20),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
-            RoundedButton btnHostRules = DarkTheme.CreateRoundedActionButton("Manage Rules...", 302, 238, 138, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
+            RoundedButton btnHostRules = DarkTheme.CreateRoundedActionButton("Manage Rules...", 378, 238, 142, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
             btnHostRules.CornerRadius = 8;
             btnHostRules.ShowBorder = true;
             System.Collections.Generic.List<HostRule> editedRules = new System.Collections.Generic.List<HostRule>(config.HostRules);
@@ -623,7 +661,7 @@ namespace HyperFetch
             {
                 Text = "simultaneous active downloads",
                 Location = new Point(246, 12),
-                Size = new Size(194, 20),
+                Size = new Size(274, 20),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
             };
@@ -633,7 +671,7 @@ namespace HyperFetch
                 Text = "Auto-start new downloads immediately when captured",
                 Checked = config.AutoStartDownload,
                 Location = new Point(140, 52),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -643,7 +681,7 @@ namespace HyperFetch
                 Text = "Enable scheduled download window",
                 Checked = config.SchedulerEnabled,
                 Location = new Point(140, 92),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextPrimary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -688,7 +726,7 @@ namespace HyperFetch
             {
                 Text = "KB/s during active window (0 = default)",
                 Location = new Point(266, 222),
-                Size = new Size(176, 20),
+                Size = new Size(254, 20),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
             };
@@ -707,12 +745,12 @@ namespace HyperFetch
             BufferedPanel pBrowser = _pages[3];
             Label l3 = DarkTheme.CreateKeyLabel("Captured types", 6, 12, 128);
             TextBox txtExts;
-            RoundedCardPanel boxExts = DarkTheme.CreateRoundedTextBox(140, 6, 300, 74, true, out txtExts);
+            RoundedCardPanel boxExts = DarkTheme.CreateRoundedTextBox(140, 6, 380, 74, true, out txtExts);
             txtExts.Text = config.CapturedExtensions;
 
             Label lExcluded = DarkTheme.CreateKeyLabel("Excluded sites", 6, 94, 128);
             TextBox txtExcluded;
-            RoundedCardPanel boxExcluded = DarkTheme.CreateRoundedTextBox(140, 88, 300, 74, true, out txtExcluded);
+            RoundedCardPanel boxExcluded = DarkTheme.CreateRoundedTextBox(140, 88, 380, 74, true, out txtExcluded);
             txtExcluded.Text = config.ExcludedHosts ?? "";
 
             CheckBox chkPopup = new CheckBox
@@ -720,7 +758,7 @@ namespace HyperFetch
                 Text = "Open download progress window when capture starts",
                 Checked = config.ShowProgressDialogOnCapture,
                 Location = new Point(140, 178),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -730,7 +768,7 @@ namespace HyperFetch
                 Text = "Show completed download popup when finished",
                 Checked = config.ShowCompletionPopup,
                 Location = new Point(140, 208),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -740,7 +778,7 @@ namespace HyperFetch
                 Text = "Confirm before starting browser download captures",
                 Checked = config.AskBeforeCapture,
                 Location = new Point(140, 238),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -759,7 +797,7 @@ namespace HyperFetch
                 Text = "Auto-extract .zip / .7z / .rar archives on completion",
                 Checked = config.AutoExtractArchives,
                 Location = new Point(140, 10),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
@@ -769,32 +807,26 @@ namespace HyperFetch
                 Text = "Scan completed downloads with Windows Defender",
                 Checked = config.DefenderScanOnComplete,
                 Location = new Point(140, 40),
-                Size = new Size(300, 24),
+                Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
 
             Label lPower = DarkTheme.CreateKeyLabel("When queue ends", 6, 84, 128);
-            ComboBox cmbPower = new ComboBox
+            ThemedComboBox cmbPower = new ThemedComboBox
             {
-                DropDownStyle = ComboBoxStyle.DropDownList,
                 Location = new Point(140, 80),
-                Size = new Size(200, 26),
-                BackColor = DarkTheme.BgCanvas,
-                ForeColor = DarkTheme.TextPrimary
+                Size = new Size(216, 28)
             };
             cmbPower.Items.AddRange(new object[] { "None", "Lock", "Sleep", "Hibernate", "Shutdown" });
             int pIdx = cmbPower.FindStringExact(string.IsNullOrEmpty(config.PostQueueAction) ? "None" : config.PostQueueAction);
             cmbPower.SelectedIndex = pIdx >= 0 ? pIdx : 0;
 
             Label lCatFld = DarkTheme.CreateKeyLabel("Category folder", 6, 130, 128);
-            ComboBox cmbCat = new ComboBox
+            ThemedComboBox cmbCat = new ThemedComboBox
             {
-                DropDownStyle = ComboBoxStyle.DropDownList,
                 Location = new Point(140, 126),
-                Size = new Size(150, 26),
-                BackColor = DarkTheme.BgCanvas,
-                ForeColor = DarkTheme.TextPrimary
+                Size = new Size(176, 28)
             };
             cmbCat.Items.AddRange(new object[] { "Programs", "Compressed", "Video", "Music", "Documents", "General" });
             cmbCat.SelectedIndex = 0;
@@ -803,8 +835,8 @@ namespace HyperFetch
                 new System.Collections.Generic.Dictionary<string, string>(config.CategoryFolders, StringComparer.OrdinalIgnoreCase);
 
             TextBox txtCatFolder;
-            RoundedCardPanel boxCatFolder = DarkTheme.CreateRoundedTextBox(140, 164, 258, 32, false, out txtCatFolder);
-            RoundedButton btnCatBrowse = DarkTheme.CreateRoundedActionButton("...", 404, 164, 36, 32, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Bold));
+            RoundedCardPanel boxCatFolder = DarkTheme.CreateRoundedTextBox(140, 164, 338, 32, false, out txtCatFolder);
+            RoundedButton btnCatBrowse = DarkTheme.CreateRoundedActionButton("...", 484, 164, 36, 32, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Bold));
             btnCatBrowse.CornerRadius = 8;
             btnCatBrowse.ShowBorder = true;
 
@@ -827,12 +859,9 @@ namespace HyperFetch
             {
                 try
                 {
-                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
-                    {
-                        if (Directory.Exists(txtCatFolder.Text)) fbd.SelectedPath = txtCatFolder.Text;
-                        if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                            txtCatFolder.Text = fbd.SelectedPath;
-                    }
+                    string picked = DarkTheme.BrowseForFolder(this, Directory.Exists(txtCatFolder.Text) ? txtCatFolder.Text : config.BaseDownloadDir, "Select category folder override");
+                    if (!string.IsNullOrEmpty(picked))
+                        txtCatFolder.Text = picked;
                 }
                 catch { }
             };
@@ -841,7 +870,7 @@ namespace HyperFetch
             {
                 Text = "Leave blank to use default <Download folder>\\<Category>",
                 Location = new Point(140, 202),
-                Size = new Size(300, 18),
+                Size = new Size(380, 18),
                 ForeColor = DarkTheme.TextMuted,
                 BackColor = DarkTheme.BgSurface
             };
@@ -854,8 +883,8 @@ namespace HyperFetch
             });
 
             Font btnFont = DarkTheme.Display(9F, FontStyle.Bold);
-            RoundedButton btnSave = DarkTheme.CreateRoundedActionButton("Save", 398, 452, 112, 36, DarkTheme.AccentPrimary, btnFont);
-            RoundedButton btnCancel = DarkTheme.CreateRoundedActionButton("Cancel", 518, 452, 106, 36, DarkTheme.BgElevated, btnFont);
+            RoundedButton btnSave = DarkTheme.CreateRoundedActionButton("Save", 478, 452, 112, 36, DarkTheme.AccentPrimary, btnFont);
+            RoundedButton btnCancel = DarkTheme.CreateRoundedActionButton("Cancel", 598, 452, 106, 36, DarkTheme.BgElevated, btnFont);
             btnSave.CornerRadius = 18;
             btnCancel.CornerRadius = 18;
             btnCancel.ShowBorder = true;
@@ -901,10 +930,16 @@ namespace HyperFetch
 
                 NewSpeedLimitKbps = (int)numSpeed.Value;
                 NewThemeMode = rbLight.Checked ? "Light" : "Dark";
+                config.SpeedLimitKbps = NewSpeedLimitKbps;
+                config.ThemeMode = NewThemeMode;
+                try { StorageManager.SaveConfig(config); } catch { }
                 this.DialogResult = DialogResult.OK;
                 this.Hide();
                 this.Close();
             };
+
+            this.AcceptButton = btnSave;
+            this.CancelButton = btnCancel;
 
             card.Controls.AddRange(new Control[] { btnSave, btnCancel });
             SelectTab(0);
@@ -1004,7 +1039,7 @@ namespace HyperFetch
                 Location = new Point(20, 138),
                 Size = new Size(382, 18),
                 Font = DarkTheme.Ui(8.25F, FontStyle.Bold),
-                ForeColor = DarkTheme.AccentDanger,
+                ForeColor = DarkTheme.TextAccentDanger,
                 BackColor = DarkTheme.BgSurface
             };
 
@@ -1069,11 +1104,14 @@ namespace HyperFetch
 
         public static string ResolveExtensionFolder()
         {
+            string baseDirClean = (AppDomain.CurrentDomain.BaseDirectory ?? ".").TrimEnd('\\', '/');
+            DirectoryInfo parentDir = null;
+            try { parentDir = Directory.GetParent(baseDirClean); } catch { }
             string[] candidates = new string[]
             {
                 Path.Combine(AppDomain.CurrentDomain.BaseDirectory ?? "", "extension"),
                 Path.Combine(Path.GetDirectoryName(Application.ExecutablePath) ?? "", "extension"),
-                Path.Combine(Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory ?? ".") != null ? Directory.GetParent(AppDomain.CurrentDomain.BaseDirectory).FullName : ".", "extension"),
+                Path.Combine(parentDir != null ? parentDir.FullName : ".", "extension"),
                 Path.Combine(StorageManager.BaseAppDir, "extension")
             };
             for (int i = 0; i < candidates.Length; i++)
@@ -1100,7 +1138,7 @@ namespace HyperFetch
         public ExtensionGuideDialog(Func<string> onRegisterHost)
         {
             this.Text = "Install Google Chrome Extension - Hyperfetch";
-            this.Size = new Size(640, 520);
+            this.Size = new Size(660, 520);
             this.StartPosition = FormStartPosition.CenterParent;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -1153,7 +1191,7 @@ namespace HyperFetch
             RoundedCardPanel infoBox = new RoundedCardPanel
             {
                 Location = new Point(20, 68),
-                Size = new Size(560, 96),
+                Size = new Size(580, 96),
                 CornerRadius = 10,
                 FillColor = DarkTheme.BgCanvas,
                 StrokeColor = DarkTheme.BorderSubtle
@@ -1173,10 +1211,11 @@ namespace HyperFetch
             {
                 Text = extDir,
                 Location = new Point(140, 12),
-                Size = new Size(406, 18),
+                Size = new Size(426, 18),
                 Font = DarkTheme.Mono(8.5F, FontStyle.Regular),
                 ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgCanvas
+                BackColor = DarkTheme.BgCanvas,
+                AutoEllipsis = true
             };
 
             BufferedLabel lblManifestK = new BufferedLabel
@@ -1193,9 +1232,9 @@ namespace HyperFetch
             {
                 Text = hasManifest ? "Ready (manifest.json verified)" : "Missing manifest.json in folder",
                 Location = new Point(140, 39),
-                Size = new Size(406, 18),
+                Size = new Size(426, 18),
                 Font = DarkTheme.Ui(8.75F, FontStyle.Bold),
-                ForeColor = hasManifest ? DarkTheme.AccentSuccess : DarkTheme.AccentDanger,
+                ForeColor = hasManifest ? DarkTheme.TextAccentSuccess : DarkTheme.TextAccentDanger,
                 BackColor = DarkTheme.BgCanvas
             };
 
@@ -1213,7 +1252,7 @@ namespace HyperFetch
             {
                 Text = "ehccogpojikjgjnghicfgamaikkcnkpo",
                 Location = new Point(140, 65),
-                Size = new Size(406, 18),
+                Size = new Size(426, 18),
                 Font = DarkTheme.Mono(8.5F, FontStyle.Regular),
                 ForeColor = DarkTheme.AccentOnSurface,
                 BackColor = DarkTheme.BgCanvas
@@ -1239,7 +1278,7 @@ namespace HyperFetch
             BufferedLabel lblSteps = new BufferedLabel
             {
                 Location = new Point(20, 200),
-                Size = new Size(560, 130),
+                Size = new Size(580, 130),
                 Font = DarkTheme.Ui(9F, FontStyle.Regular),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface,
@@ -1255,49 +1294,49 @@ namespace HyperFetch
             {
                 Text = "",
                 Location = new Point(20, 336),
-                Size = new Size(560, 22),
+                Size = new Size(580, 22),
                 Font = DarkTheme.Ui(8.75F, FontStyle.Bold),
-                ForeColor = DarkTheme.AccentSuccess,
+                ForeColor = DarkTheme.TextAccentSuccess,
                 BackColor = DarkTheme.BgSurface
             };
 
             Font btnFont = DarkTheme.Ui(8.75F, FontStyle.Regular);
             Font btnBold = DarkTheme.Display(9F, FontStyle.Bold);
 
-            RoundedButton btnCopyUrl = DarkTheme.CreateRoundedActionButton("Copy chrome://extensions", 20, 366, 182, 34, DarkTheme.BgElevated, btnFont);
+            RoundedButton btnCopyUrl = DarkTheme.CreateRoundedActionButton("Copy chrome://extensions", 20, 366, 212, 34, DarkTheme.BgElevated, btnFont);
             btnCopyUrl.IconName = "copy";
             btnCopyUrl.CornerRadius = 17;
             btnCopyUrl.ShowBorder = true;
 
-            RoundedButton btnOpenDir = DarkTheme.CreateRoundedActionButton("Open Folder", 210, 366, 128, 34, DarkTheme.BgElevated, btnFont);
+            RoundedButton btnOpenDir = DarkTheme.CreateRoundedActionButton("Open Folder", 240, 366, 134, 34, DarkTheme.BgElevated, btnFont);
             btnOpenDir.IconName = "folder";
             btnOpenDir.CornerRadius = 17;
             btnOpenDir.ShowBorder = true;
 
-            RoundedButton btnCopyDir = DarkTheme.CreateRoundedActionButton("Copy Path", 346, 366, 114, 34, DarkTheme.BgElevated, btnFont);
+            RoundedButton btnCopyDir = DarkTheme.CreateRoundedActionButton("Copy Path", 382, 366, 118, 34, DarkTheme.BgElevated, btnFont);
             btnCopyDir.IconName = "copy";
             btnCopyDir.CornerRadius = 17;
             btnCopyDir.ShowBorder = true;
 
-            RoundedButton btnRegHost = DarkTheme.CreateRoundedActionButton("Register Browser Host", 20, 410, 210, 36, DarkTheme.AccentPrimary, btnBold);
+            RoundedButton btnRegHost = DarkTheme.CreateRoundedActionButton("Register Browser Host", 20, 410, 212, 36, DarkTheme.AccentPrimary, btnBold);
             btnRegHost.IconName = "chrome";
             btnRegHost.CornerRadius = 18;
 
-            RoundedButton btnClose = DarkTheme.CreateRoundedActionButton("Close", 472, 410, 108, 36, DarkTheme.BgElevated, btnFont);
+            RoundedButton btnClose = DarkTheme.CreateRoundedActionButton("Close", 492, 410, 108, 36, DarkTheme.BgElevated, btnFont);
             btnClose.CornerRadius = 18;
             btnClose.ShowBorder = true;
 
             btnCopyUrl.Click += (s, e) =>
             {
                 try { Clipboard.SetText("chrome://extensions"); } catch { }
-                lblFeedback.ForeColor = DarkTheme.AccentSuccess;
+                lblFeedback.ForeColor = DarkTheme.TextAccentSuccess;
                 lblFeedback.Text = "Copied chrome://extensions to clipboard — paste it into Chrome's address bar.";
             };
 
             btnCopyDir.Click += (s, e) =>
             {
                 try { Clipboard.SetText(extDir); } catch { }
-                lblFeedback.ForeColor = DarkTheme.AccentSuccess;
+                lblFeedback.ForeColor = DarkTheme.TextAccentSuccess;
                 lblFeedback.Text = "Copied extension folder path to clipboard.";
             };
 
@@ -1307,18 +1346,18 @@ namespace HyperFetch
                 {
                     if (!Directory.Exists(extDir))
                     {
-                        lblFeedback.ForeColor = DarkTheme.AccentDanger;
+                        lblFeedback.ForeColor = DarkTheme.TextAccentDanger;
                         lblFeedback.Text = "Extension folder was not found at: " + extDir;
                         return;
                     }
                     try { IconFactory.EnsureExtensionIcons(Path.Combine(extDir, "icons")); } catch { }
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "\"" + extDir + "\"") { UseShellExecute = true });
-                    lblFeedback.ForeColor = DarkTheme.AccentSuccess;
+                    lblFeedback.ForeColor = DarkTheme.TextAccentSuccess;
                     lblFeedback.Text = "Opened extension\\ folder in Windows Explorer.";
                 }
                 catch (Exception ex)
                 {
-                    lblFeedback.ForeColor = DarkTheme.AccentDanger;
+                    lblFeedback.ForeColor = DarkTheme.TextAccentDanger;
                     lblFeedback.Text = "Could not open folder: " + ex.Message;
                 }
             };
@@ -1331,12 +1370,12 @@ namespace HyperFetch
                 try
                 {
                     string res = onRegisterHost();
-                    lblFeedback.ForeColor = DarkTheme.AccentSuccess;
+                    lblFeedback.ForeColor = DarkTheme.TextAccentSuccess;
                     lblFeedback.Text = string.IsNullOrEmpty(res) ? "Chrome extension and native messaging host registered." : res;
                 }
                 catch (Exception ex)
                 {
-                    lblFeedback.ForeColor = DarkTheme.AccentDanger;
+                    lblFeedback.ForeColor = DarkTheme.TextAccentDanger;
                     lblFeedback.Text = "Registration failed: " + ex.Message;
                 }
                 finally
@@ -1385,17 +1424,35 @@ namespace HyperFetch
             string defaultDir,
             int defaultConnections,
             Action<CaptureConfirmDialog, CapturePayload, string, int, bool, bool> onDecision)
+            : this(payload, defaultDir, defaultConnections, null, onDecision)
+        {
+        }
+
+        public CaptureConfirmDialog(
+            CapturePayload payload,
+            string defaultDir,
+            int defaultConnections,
+            AppConfig config,
+            Action<CaptureConfirmDialog, CapturePayload, string, int, bool, bool> onDecision)
         {
             CapturePayload src = payload ?? new CapturePayload();
             string rawUrl = src.url ?? "";
             string fileName = !string.IsNullOrWhiteSpace(src.fileName)
                 ? FormatUtils.SanitizeFileName(src.fileName)
                 : GuessFileNameFromUrl(rawUrl);
-            string category = FormatUtils.GetCategory(fileName);
+            string category = FormatUtils.GetCategory(fileName, config);
             string folder = !string.IsNullOrWhiteSpace(defaultDir)
                 ? defaultDir
-                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HyperFetch");
-            string subDir = Path.Combine(folder, category);
+                : (config != null && !string.IsNullOrWhiteSpace(config.BaseDownloadDir)
+                    ? config.BaseDownloadDir
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HyperFetch"));
+            Func<string, string> resolveFolderForCategory = catName =>
+            {
+                if (config != null && (string.IsNullOrWhiteSpace(defaultDir) || string.Equals(defaultDir, config.BaseDownloadDir, StringComparison.OrdinalIgnoreCase)))
+                    return FormatUtils.ResolveCategoryFolder(catName, config);
+                return Path.Combine(folder, catName);
+            };
+            string subDir = resolveFolderForCategory(category);
 
             SelectedConnections = Math.Max(1, Math.Min(32, defaultConnections));
             SaveDirectory = subDir;
@@ -1465,15 +1522,8 @@ namespace HyperFetch
             RoundedCardPanel boxName = DarkTheme.CreateRoundedTextBox(100, 88, 438, 32, false, out txtName);
             txtName.Text = fileName;
 
-            txtName.TextChanged += (s, e) =>
-            {
-                string nextCat = FormatUtils.GetCategory(txtName.Text.Trim());
-                Color nextCol = DarkTheme.GetCategoryAccentColor(nextCat);
-                lblCatBadge.Text = nextCat;
-                lblCatBadge.ForeColor = nextCol;
-                badgeCat.StrokeColor = nextCol;
-                badgeCat.Invalidate();
-            };
+            bool suppressFolderTrack = false;
+            bool userEditedFolder = false;
 
             Label lFolder = new BufferedLabel
             {
@@ -1487,7 +1537,29 @@ namespace HyperFetch
 
             TextBox txtFolder;
             RoundedCardPanel boxFolder = DarkTheme.CreateRoundedTextBox(18, 150, 236, 32, false, out txtFolder);
+            suppressFolderTrack = true;
             txtFolder.Text = subDir;
+            suppressFolderTrack = false;
+            txtFolder.TextChanged += (s, e) =>
+            {
+                if (!suppressFolderTrack) userEditedFolder = true;
+            };
+
+            txtName.TextChanged += (s, e) =>
+            {
+                string nextCat = FormatUtils.GetCategory(txtName.Text.Trim(), config);
+                Color nextCol = DarkTheme.GetCategoryAccentColor(nextCat);
+                lblCatBadge.Text = nextCat;
+                lblCatBadge.ForeColor = nextCol;
+                badgeCat.StrokeColor = nextCol;
+                badgeCat.Invalidate();
+                if (!userEditedFolder)
+                {
+                    suppressFolderTrack = true;
+                    txtFolder.Text = resolveFolderForCategory(nextCat);
+                    suppressFolderTrack = false;
+                }
+            };
 
             RoundedButton btnBrowse = DarkTheme.CreateRoundedActionButton("...", 260, 150, 36, 32, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Bold));
             btnBrowse.CornerRadius = 8;
@@ -1513,13 +1585,10 @@ namespace HyperFetch
                 try
                 {
                     this.TopMost = false;
-                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+                    string picked = DarkTheme.BrowseForFolder(this, Directory.Exists(txtFolder.Text) ? txtFolder.Text : folder, "Select save folder");
+                    if (!string.IsNullOrEmpty(picked))
                     {
-                        fbd.SelectedPath = Directory.Exists(txtFolder.Text) ? txtFolder.Text : folder;
-                        if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                        {
-                            txtFolder.Text = fbd.SelectedPath;
-                        }
+                        txtFolder.Text = picked;
                     }
                 }
                 catch { }
@@ -1634,7 +1703,11 @@ namespace HyperFetch
             {
                 string last = Path.GetFileName(u.LocalPath);
                 if (!string.IsNullOrWhiteSpace(last))
-                    return FormatUtils.SanitizeFileName(Uri.UnescapeDataString(last));
+                {
+                    string unescaped = last;
+                    try { unescaped = Uri.UnescapeDataString(last); } catch { }
+                    return FormatUtils.SanitizeFileName(unescaped);
+                }
             }
             return "download.bin";
         }

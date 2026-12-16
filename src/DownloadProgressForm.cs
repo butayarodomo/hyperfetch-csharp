@@ -226,7 +226,7 @@ namespace HyperFetch
         {
             this.Text = FormatProgressTitle();
             this.Size = new Size(680, 542);
-            this.MinimumSize = new Size(620, 498);
+            this.MinimumSize = new Size(660, 498);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.Font = DarkTheme.Ui(9F, FontStyle.Regular);
             this.Padding = new Padding(14);
@@ -257,7 +257,7 @@ namespace HyperFetch
             RoundedCardPanel tabHeader = new RoundedCardPanel();
             tabHeader.Dock = DockStyle.Top;
             tabHeader.Height = 38;
-            tabHeader.Padding = new Padding(0, 1, 2, 1);
+            tabHeader.Padding = new Padding(6, 3, 8, 3);
             tabHeader.CornerRadius = 8;
             tabHeader.FillColor = DarkTheme.BgHeader;
             tabHeader.StrokeColor = DarkTheme.BorderSubtle;
@@ -278,7 +278,7 @@ namespace HyperFetch
             _lblHeroPercent.Text = "0.0%";
             _lblHeroPercent.Dock = DockStyle.Right;
             _lblHeroPercent.Width = 76;
-            _lblHeroPercent.Padding = new Padding(0, 0, 12, 0);
+            _lblHeroPercent.Padding = new Padding(0, 0, 6, 0);
             _lblHeroPercent.TextAlign = ContentAlignment.MiddleRight;
             _lblHeroPercent.Font = DarkTheme.Mono(10.5F, FontStyle.Bold);
             _lblHeroPercent.ForeColor = DarkTheme.AccentOnSurface;
@@ -288,7 +288,8 @@ namespace HyperFetch
             _lblPartsBadge = new BufferedLabel();
             _lblPartsBadge.Text = "0/0 parts";
             _lblPartsBadge.Dock = DockStyle.Right;
-            _lblPartsBadge.Width = 86;
+            _lblPartsBadge.Width = 106;
+            _lblPartsBadge.Padding = new Padding(0, 0, 6, 0);
             _lblPartsBadge.TextAlign = ContentAlignment.MiddleRight;
             _lblPartsBadge.Font = DarkTheme.Mono(8.5F, FontStyle.Regular);
             _lblPartsBadge.ForeColor = DarkTheme.TextMuted;
@@ -318,7 +319,7 @@ namespace HyperFetch
             _lblStatus.Font = DarkTheme.Ui(9.25F, FontStyle.Bold);
             statsCard.Controls.Add(_lblStatus);
 
-            _lblResume = MakeRightBadgeLabel(statsCard.Width - 172, 94, 154, "Resume: Yes", DarkTheme.AccentSuccess);
+            _lblResume = MakeRightBadgeLabel(statsCard.Width - 172, 94, 154, "Resume: Yes", DarkTheme.TextAccentSuccess);
             statsCard.Controls.Add(_lblResume);
 
             statsCard.Controls.Add(MakeKeyLabel(keyX, 118, "Server:"));
@@ -350,7 +351,7 @@ namespace HyperFetch
             _lblNotice.Size = new Size(statsCard.Width - (keyX * 2), 20);
             _lblNotice.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _lblNotice.Font = DarkTheme.Ui(8.5F, FontStyle.Regular);
-            _lblNotice.ForeColor = DarkTheme.AccentWarn;
+            _lblNotice.ForeColor = DarkTheme.TextAccentWarn;
             _lblNotice.BackColor = DarkTheme.BgSurface;
             _lblNotice.AutoEllipsis = true;
             _lblNotice.Visible = false;
@@ -539,6 +540,22 @@ namespace HyperFetch
             _partInfoExpanded = !_partInfoExpanded;
             _segmentsCard.Visible = _partInfoExpanded;
             _btnPartInfoToggle.Text = _partInfoExpanded ? "^  Part Info" : "v  Part Info";
+            if (!_isCompletedMode)
+            {
+                int curW = Math.Max(660, this.Width);
+                if (_partInfoExpanded)
+                {
+                    this.MinimumSize = new Size(660, 498);
+                    this.MaximumSize = Size.Empty;
+                    this.Size = new Size(curW, 542);
+                }
+                else
+                {
+                    this.MinimumSize = new Size(660, 374);
+                    this.MaximumSize = new Size(1600, 396);
+                    this.Size = new Size(curW, 378);
+                }
+            }
         }
 
         private void InitializeCompletedLayout()
@@ -575,7 +592,7 @@ namespace HyperFetch
             _lblCompTitle.Size = new Size(370, 26);
             _lblCompTitle.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _lblCompTitle.Font = DarkTheme.Display(12.5F, FontStyle.Bold);
-            _lblCompTitle.ForeColor = DarkTheme.AccentSuccess;
+            _lblCompTitle.ForeColor = DarkTheme.TextAccentSuccess;
             _lblCompTitle.BackColor = DarkTheme.BgSurface;
             card.Controls.Add(_lblCompTitle);
 
@@ -720,7 +737,7 @@ namespace HyperFetch
             _lblCompNotice.Size = new Size(card.Width - 36, 18);
             _lblCompNotice.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _lblCompNotice.Font = DarkTheme.Ui(8.5F, FontStyle.Italic);
-            _lblCompNotice.ForeColor = DarkTheme.AccentWarn;
+            _lblCompNotice.ForeColor = DarkTheme.TextAccentWarn;
             _lblCompNotice.BackColor = DarkTheme.BgSurface;
             _lblCompNotice.Text = "";
             _lblCompNotice.Visible = false;
@@ -919,9 +936,9 @@ namespace HyperFetch
             if (_uiTimer != null) _uiTimer.Interval = 1000;
             this.BringToFront();
             this.Activate();
-            if (_btnCompOpenFile != null && _btnCompOpenFile.Enabled)
+            if (_btnCompOpenFolder != null && _btnCompOpenFolder.Enabled)
             {
-                _btnCompOpenFile.Focus();
+                _btnCompOpenFolder.Focus();
             }
         }
 
@@ -935,9 +952,18 @@ namespace HyperFetch
             _pnlInProgress.Visible = true;
             _pnlInProgress.BringToFront();
 
-            this.MinimumSize = new Size(620, 498);
-            this.MaximumSize = Size.Empty;
-            ApplyModeBounds(680, 542, centerBeforeResize);
+            if (_partInfoExpanded)
+            {
+                this.MinimumSize = new Size(660, 498);
+                this.MaximumSize = Size.Empty;
+                ApplyModeBounds(680, 542, centerBeforeResize);
+            }
+            else
+            {
+                this.MinimumSize = new Size(660, 374);
+                this.MaximumSize = new Size(1600, 396);
+                ApplyModeBounds(680, 378, centerBeforeResize);
+            }
 
             this.Text = FormatProgressTitle();
             if (_uiTimer != null) _uiTimer.Interval = 250;
@@ -1017,21 +1043,10 @@ namespace HyperFetch
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (_isCompletedMode && _pnlCompleted != null && _pnlCompleted.Visible)
+            if (keyData == Keys.Escape)
             {
-                if (keyData == Keys.Escape)
-                {
-                    this.Close();
-                    return true;
-                }
-                if (keyData == Keys.Enter)
-                {
-                    if (_btnCompOpenFile != null && _btnCompOpenFile.Enabled)
-                    {
-                        PerformOpenFileAction();
-                        return true;
-                    }
-                }
+                this.Close();
+                return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
         }
@@ -1143,7 +1158,18 @@ namespace HyperFetch
             if (_btnCompOpenFile.Enabled != exists) _btnCompOpenFile.Enabled = exists;
             if (!exists)
             {
+                if (_lblCompNotice.ForeColor != DarkTheme.TextAccentWarn) _lblCompNotice.ForeColor = DarkTheme.TextAccentWarn;
                 DarkTheme.SetControlText(_lblCompNotice, "File not found at destination folder.");
+                if (!_lblCompNotice.Visible) _lblCompNotice.Visible = true;
+            }
+            else if (!string.IsNullOrEmpty(_item.PostActionStatus))
+            {
+                bool warnPost = _item.PostActionStatus.IndexOf("fail", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                _item.PostActionStatus.IndexOf("threat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                _item.PostActionStatus.IndexOf("warn", StringComparison.OrdinalIgnoreCase) >= 0;
+                Color postCol = warnPost ? DarkTheme.TextAccentWarn : DarkTheme.TextAccentSuccess;
+                if (_lblCompNotice.ForeColor != postCol) _lblCompNotice.ForeColor = postCol;
+                DarkTheme.SetControlText(_lblCompNotice, _item.PostActionStatus);
                 if (!_lblCompNotice.Visible) _lblCompNotice.Visible = true;
             }
             else
@@ -1200,14 +1226,14 @@ namespace HyperFetch
             double displayPct = verifying ? 100.0 : _item.ProgressPercent;
             DarkTheme.SetControlText(_lblHeroPercent, string.Format("{0:0.0}%", displayPct));
             Color heroCol;
-            if (_item.Status == "Error")
-                heroCol = DarkTheme.AccentDanger;
+            if (_item.Status == DownloadStatus.Error)
+                heroCol = DarkTheme.TextAccentDanger;
             else if (verifying)
-                heroCol = DarkTheme.AccentPurple;
-            else if (_item.Status == "Paused")
-                heroCol = DarkTheme.AccentPaused;
-            else if (_item.Status == "Completed" || _item.ProgressPercent >= 99.9)
-                heroCol = DarkTheme.AccentSuccess;
+                heroCol = DarkTheme.TextAccentPurple;
+            else if (_item.Status == DownloadStatus.Paused)
+                heroCol = DarkTheme.TextAccentWarn;
+            else if (_item.Status == DownloadStatus.Completed || _item.ProgressPercent >= 99.9)
+                heroCol = DarkTheme.TextAccentSuccess;
             else
                 heroCol = DarkTheme.AccentOnSurface;
             if (_lblHeroPercent.ForeColor != heroCol) _lblHeroPercent.ForeColor = heroCol;
@@ -1239,7 +1265,7 @@ namespace HyperFetch
                 if (_verifyBanner != null && _verifyBanner.Visible) _verifyBanner.Visible = false;
                 if (_lblNotice != null)
                 {
-                    if (_lblNotice.ForeColor != DarkTheme.AccentDanger) _lblNotice.ForeColor = DarkTheme.AccentDanger;
+                    if (_lblNotice.ForeColor != DarkTheme.TextAccentDanger) _lblNotice.ForeColor = DarkTheme.TextAccentDanger;
                     DarkTheme.SetControlText(_lblNotice, "Error: " + _item.ErrorMessage);
                     if (!_lblNotice.Visible) _lblNotice.Visible = true;
                 }
@@ -1261,7 +1287,7 @@ namespace HyperFetch
                 if (_verifyBanner != null && _verifyBanner.Visible) _verifyBanner.Visible = false;
                 if (_lblNotice != null)
                 {
-                    if (_lblNotice.ForeColor != DarkTheme.AccentWarn) _lblNotice.ForeColor = DarkTheme.AccentWarn;
+                    if (_lblNotice.ForeColor != DarkTheme.TextAccentWarn) _lblNotice.ForeColor = DarkTheme.TextAccentWarn;
                     DarkTheme.SetControlText(_lblNotice, "Notice: " + _item.RestartReason);
                     if (!_lblNotice.Visible) _lblNotice.Visible = true;
                 }
@@ -1290,7 +1316,7 @@ namespace HyperFetch
             if (verifying)
             {
                 DarkTheme.SetControlText(_lblSpeed, "Checking integrity...");
-                if (_lblSpeed.ForeColor != DarkTheme.AccentPurple) _lblSpeed.ForeColor = DarkTheme.AccentPurple;
+                if (_lblSpeed.ForeColor != DarkTheme.TextAccentPurple) _lblSpeed.ForeColor = DarkTheme.TextAccentPurple;
                 DarkTheme.SetControlText(_lblEta, "");
                 if (_lblEta.Visible) _lblEta.Visible = false;
             }
@@ -1298,14 +1324,18 @@ namespace HyperFetch
             {
                 if (!_lblEta.Visible) _lblEta.Visible = true;
                 DarkTheme.SetControlText(_lblSpeed, FormatUtils.FormatSpeed(_item.SpeedBps));
-                Color spdCol = _item.SpeedBps > 0 ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                Color spdCol = _item.SpeedBps > 0 ? DarkTheme.TextAccentCyan : DarkTheme.TextMuted;
                 if (_lblSpeed.ForeColor != spdCol) _lblSpeed.ForeColor = spdCol;
 
                 long rem = Math.Max(0L, _item.TotalBytes - _item.DownloadedBytes);
-                DarkTheme.SetControlText(_lblEta, _item.Status == "Completed" ? "ETA: Done" : ("ETA: " + FormatUtils.FormatEta(rem, _item.SpeedBps) + " left"));
+                string etaFmt = FormatUtils.FormatEta(rem, _item.SpeedBps);
+                string etaDisp = _item.Status == DownloadStatus.Completed
+                    ? "ETA: Done"
+                    : (etaFmt == "--" ? "ETA: --" : ("ETA: " + etaFmt + " left"));
+                DarkTheme.SetControlText(_lblEta, etaDisp);
             }
             DarkTheme.SetControlText(_lblResume, "Resume: " + (_item.SupportsRange ? "Yes" : "No"));
-            Color resCol = _item.SupportsRange ? DarkTheme.AccentSuccess : DarkTheme.AccentWarn;
+            Color resCol = _item.SupportsRange ? DarkTheme.TextAccentSuccess : DarkTheme.TextAccentWarn;
             if (_lblResume.ForeColor != resCol) _lblResume.ForeColor = resCol;
 
             bool canPause = _item.Status != "Completed" && !verifying;

@@ -41,6 +41,13 @@ namespace HyperFetch
         public static readonly Color AccentSuccess = Color.FromArgb(52, 199, 89);   // #34C759 green
         public static readonly Color AccentInk = Color.FromArgb(250, 251, 255);     // white text on purple/cyan
 
+        // High-contrast text accent tokens: identical to Accent* in Dark Mode, WCAG-AA readable in Light Mode
+        public static Color TextAccentCyan { get { return IsLightMode ? Color.FromArgb(18, 108, 198) : AccentCyan; } }
+        public static Color TextAccentPurple { get { return IsLightMode ? Color.FromArgb(116, 54, 204) : AccentPurple; } }
+        public static Color TextAccentWarn { get { return IsLightMode ? Color.FromArgb(180, 98, 4) : AccentWarn; } }
+        public static Color TextAccentDanger { get { return IsLightMode ? Color.FromArgb(198, 40, 40) : AccentDanger; } }
+        public static Color TextAccentSuccess { get { return IsLightMode ? Color.FromArgb(20, 134, 62) : AccentSuccess; } }
+
         public static Color GetCategoryAccentColor(string category)
         {
             if (string.Equals(category, "Programs", StringComparison.OrdinalIgnoreCase))
@@ -64,19 +71,22 @@ namespace HyperFetch
 
         public static string GetCategoryShortSubtitle(string category)
         {
+            if (string.IsNullOrWhiteSpace(category)) return "Other";
             if (string.Equals(category, "Programs", StringComparison.OrdinalIgnoreCase)) return "Apps";
             if (string.Equals(category, "Music", StringComparison.OrdinalIgnoreCase)) return "Music";
             if (string.Equals(category, "Video", StringComparison.OrdinalIgnoreCase)) return "Video";
             if (string.Equals(category, "Documents", StringComparison.OrdinalIgnoreCase)) return "Document";
             if (string.Equals(category, "Compressed", StringComparison.OrdinalIgnoreCase)) return "Compressed";
-            return "Other";
+            if (string.Equals(category, "General", StringComparison.OrdinalIgnoreCase)) return "Other";
+            if (string.Equals(category, "Other", StringComparison.OrdinalIgnoreCase)) return "Other";
+            return category.Trim();
         }
 
         public static Color GetLatencyColor(int latencyMs)
         {
-            if (latencyMs <= 80) return AccentSuccess;
-            if (latencyMs <= 200) return AccentWarn;
-            return AccentDanger;
+            if (latencyMs <= 80) return TextAccentSuccess;
+            if (latencyMs <= 200) return TextAccentWarn;
+            return TextAccentDanger;
         }
 
         public static Color AccentOnSurface
@@ -153,35 +163,22 @@ namespace HyperFetch
         }
 
         /// <summary>
-        /// Takes a thread-safe defensive snapshot of an item's Segments list while worker
-        /// threads may be adding or rebuilding segments concurrently.
+        /// Takes a thread-safe defensive deep snapshot of an item's Segments list under item.SyncRoot.
         /// </summary>
         public static List<SegmentState> SnapshotSegments(DownloadItem item)
         {
             List<SegmentState> result = new List<SegmentState>();
             if (item == null) return result;
-            List<SegmentState> src = item.Segments;
-            if (src == null) return result;
-
-            for (int attempt = 0; attempt < 3; attempt++)
+            lock (item.SyncRoot)
             {
-                src = item.Segments;
-                if (src == null) return result;
-                result.Clear();
-                try
+                List<SegmentState> src = item.Segments;
+                if (src == null || src.Count == 0) return result;
+                result.Capacity = src.Count;
+                for (int i = 0; i < src.Count; i++)
                 {
-                    int count = src.Count;
-                    if (result.Capacity < count) result.Capacity = count;
-                    for (int i = 0; i < count; i++)
-                    {
-                        SegmentState seg = src[i];
-                        if (seg != null) result.Add(seg);
-                    }
-                    return result;
+                    SegmentState seg = src[i];
+                    if (seg != null) result.Add(seg.Clone());
                 }
-                catch (ArgumentOutOfRangeException) { }
-                catch (ArgumentException) { }
-                catch (InvalidOperationException) { }
             }
             return result;
         }
@@ -218,12 +215,12 @@ namespace HyperFetch
             if (string.IsNullOrEmpty(status)) return TextPrimary;
             string trimmed = status.Trim();
             if (trimmed.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return AccentSuccess;
+                trimmed.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) return TextAccentSuccess;
             if (trimmed.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) ||
                 trimmed.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) return AccentOnSurface;
-            if (trimmed.StartsWith("Verifying", StringComparison.OrdinalIgnoreCase)) return AccentPurple;
-            if (trimmed.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return AccentPaused;
-            if (trimmed.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return AccentDanger;
+            if (trimmed.StartsWith("Verifying", StringComparison.OrdinalIgnoreCase)) return TextAccentPurple;
+            if (trimmed.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) return TextAccentWarn;
+            if (trimmed.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) return TextAccentDanger;
             return TextPrimary;
         }
 
@@ -254,6 +251,37 @@ namespace HyperFetch
 
         [DllImport("uxtheme.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr hwnd, string pszSubAppName, string pszSubIdList);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        private const int EM_SETCUEBANNER = 0x1501;
+
+        public static void SetCueBanner(TextBox textBox, string placeholder)
+        {
+            if (textBox == null || string.IsNullOrEmpty(placeholder)) return;
+            Action apply = () =>
+            {
+                if (!textBox.IsDisposed && textBox.IsHandleCreated)
+                {
+                    try { SendMessage(textBox.Handle, EM_SETCUEBANNER, (IntPtr)1, placeholder); } catch { }
+                }
+            };
+            textBox.HandleCreated += (s, e) => apply();
+            if (textBox.IsHandleCreated) apply();
+        }
+
+        public static string BrowseForFolder(IWin32Window owner, string initialPath, string description = null)
+        {
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                if (!string.IsNullOrEmpty(description)) fbd.Description = description;
+                if (!string.IsNullOrWhiteSpace(initialPath)) fbd.SelectedPath = initialPath;
+                if (fbd.ShowDialog(owner) == DialogResult.OK && !string.IsNullOrWhiteSpace(fbd.SelectedPath))
+                    return fbd.SelectedPath;
+            }
+            return null;
+        }
 
         private sealed class ChromeHookState
         {
@@ -330,9 +358,11 @@ namespace HyperFetch
             else if (bg == AccentDanger)
             {
                 btn.Variant = ButtonVariant.Danger;
-                btn.BaseColor = Color.Transparent;
-                btn.HoverColor = IsLightMode ? Color.FromArgb(250, 232, 232) : Color.FromArgb(52, 28, 32);
-                btn.ForeColor = AccentDanger;
+                btn.ShowBorder = true;
+                btn.BaseColor = IsLightMode ? Color.FromArgb(253, 238, 238) : Color.FromArgb(44, 22, 26);
+                btn.BorderColor = IsLightMode ? Color.FromArgb(224, 132, 132) : Color.FromArgb(136, 52, 58);
+                btn.HoverColor = IsLightMode ? Color.FromArgb(248, 220, 220) : Color.FromArgb(62, 28, 34);
+                btn.ForeColor = TextAccentDanger;
             }
             else
             {
@@ -483,8 +513,19 @@ namespace HyperFetch
             if (Is(c, 176, 182, 196) || Is(c, 78, 82, 94) || Is(c, 203, 213, 225) || Is(c, 184, 187, 192) || Is(c, 51, 65, 85) || Is(c, 74, 78, 84)) return TextSecondary;
             if (Is(c, 118, 124, 140) || Is(c, 120, 125, 138) || Is(c, 148, 163, 184) || Is(c, 124, 128, 135) || Is(c, 100, 116, 139) || Is(c, 123, 127, 134)) return TextMuted;
             if (Is(c, 124, 114, 246) || Is(c, 136, 152, 252) || Is(c, 94, 78, 214) || Is(c, 16, 185, 129) || Is(c, 233, 161, 59) || Is(c, 14, 165, 233)) return AccentOnSurface;
-            if (Is(c, 239, 83, 80) || Is(c, 239, 68, 68) || Is(c, 217, 105, 95)) return AccentDanger;
-            if (Is(c, 52, 199, 89) || Is(c, 52, 211, 153) || Is(c, 116, 181, 140) || Is(c, 4, 120, 87)) return AccentSuccess;
+            if (Is(c, 86, 168, 245) || Is(c, 18, 108, 198)) return TextAccentCyan;
+            if (Is(c, 163, 103, 247) || Is(c, 116, 54, 204)) return TextAccentPurple;
+            if (Is(c, 245, 158, 11) || Is(c, 180, 98, 4)) return TextAccentWarn;
+            if (Is(c, 239, 83, 80) || Is(c, 239, 68, 68) || Is(c, 217, 105, 95) || Is(c, 198, 40, 40)) return TextAccentDanger;
+            if (Is(c, 52, 199, 89) || Is(c, 52, 211, 153) || Is(c, 116, 181, 140) || Is(c, 4, 120, 87) || Is(c, 20, 134, 62)) return TextAccentSuccess;
+            return c;
+        }
+
+        public static Color MapBorderToken(Color c)
+        {
+            if (c == Color.Empty || c == Color.Transparent) return BorderSubtle;
+            if (Is(c, 46, 50, 62) || Is(c, 204, 205, 212)) return BorderSubtle;
+            if (Is(c, 68, 74, 92) || Is(c, 176, 178, 188)) return BorderStrong;
             return c;
         }
 
@@ -643,6 +684,7 @@ namespace HyperFetch
             {
                 RoundedCardPanel rcp = (RoundedCardPanel)node;
                 rcp.BackColor = rcp.IsInputBox ? BgCanvas : MapSurfaceToken(rcp.BackColor);
+                rcp.StrokeColor = MapBorderToken(rcp.StrokeColor);
             }
             else if (node is BufferedListView)
             {
@@ -655,22 +697,48 @@ namespace HyperFetch
                 node.BackColor = BgSurface;
                 node.ForeColor = TextPrimary;
             }
-            else if (node is TextBox || node is NumericUpDown || node is ComboBox)
+            else if (node is TextBox || node is NumericUpDown || node is ComboBox || node is ListBox)
             {
                 node.BackColor = BgCanvas;
                 node.ForeColor = TextPrimary;
                 ApplyDarkScrollbars(node);
             }
+            else if (node is ThemedComboBox)
+            {
+                node.BackColor = BgCanvas;
+                node.ForeColor = TextPrimary;
+            }
             else if (node is RoundedButton)
             {
                 RoundedButton rb = (RoundedButton)node;
-                if (rb.BaseColor != Color.Transparent && rb.Variant != ButtonVariant.Primary)
+                if (rb.Variant == ButtonVariant.Primary)
                 {
-                    rb.BaseColor = MapSurfaceToken(rb.BaseColor);
+                    rb.BaseColor = AccentPrimary;
+                    rb.HoverColor = Brighten(AccentPrimary, 0.12f);
+                    rb.ForeColor = AccentInk;
                 }
-                rb.HoverColor = HoverWash;
-                rb.BorderColor = BorderSubtle;
-                rb.ForeColor = MapTextToken(rb.ForeColor);
+                else if (rb.Variant == ButtonVariant.Danger)
+                {
+                    rb.ShowBorder = true;
+                    rb.BaseColor = IsLightMode ? Color.FromArgb(253, 238, 238) : Color.FromArgb(44, 22, 26);
+                    rb.BorderColor = IsLightMode ? Color.FromArgb(224, 132, 132) : Color.FromArgb(136, 52, 58);
+                    rb.HoverColor = IsLightMode ? Color.FromArgb(248, 220, 220) : Color.FromArgb(62, 28, 34);
+                    rb.ForeColor = TextAccentDanger;
+                }
+                else
+                {
+                    if (rb.BaseColor != Color.Transparent)
+                    {
+                        rb.BaseColor = MapSurfaceToken(rb.BaseColor);
+                    }
+                    rb.HoverColor = HoverWash;
+                    rb.BorderColor = MapBorderToken(rb.BorderColor);
+                    rb.ForeColor = MapTextToken(rb.ForeColor);
+                }
+                if (rb.IconColor != Color.Empty)
+                {
+                    rb.IconColor = MapTextToken(rb.IconColor);
+                }
             }
             else if (node is Label || node is CheckBox || node is RadioButton)
             {
@@ -698,6 +766,106 @@ namespace HyperFetch
             lv.ForeColor = TextPrimary;
             lv.RecalculateColumnWidths();
             lv.Invalidate();
+        }
+
+        private sealed class ThemedMenuColorTable : ProfessionalColorTable
+        {
+            public override Color ToolStripDropDownBackground { get { return BgSurface; } }
+            public override Color ImageMarginGradientBegin { get { return BgSurface; } }
+            public override Color ImageMarginGradientMiddle { get { return BgSurface; } }
+            public override Color ImageMarginGradientEnd { get { return BgSurface; } }
+            public override Color MenuBorder { get { return BorderStrong; } }
+            public override Color MenuItemBorder { get { return BorderSubtle; } }
+            public override Color MenuItemSelected { get { return BgSelected; } }
+            public override Color MenuItemSelectedGradientBegin { get { return BgSelected; } }
+            public override Color MenuItemSelectedGradientEnd { get { return BgSelected; } }
+            public override Color MenuItemPressedGradientBegin { get { return BgElevated; } }
+            public override Color MenuItemPressedGradientEnd { get { return BgElevated; } }
+            public override Color SeparatorDark { get { return BorderSubtle; } }
+            public override Color SeparatorLight { get { return Color.Transparent; } }
+            public override Color CheckBackground { get { return AccentSoft; } }
+            public override Color CheckSelectedBackground { get { return AccentSoft; } }
+            public override Color CheckPressedBackground { get { return AccentSoft; } }
+        }
+
+        public sealed class DarkToolStripRenderer : ToolStripProfessionalRenderer
+        {
+            public DarkToolStripRenderer() : base(new ThemedMenuColorTable())
+            {
+                this.RoundedEdges = false;
+            }
+
+            protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+            {
+                if (e.Item != null)
+                {
+                    e.TextColor = !e.Item.Enabled
+                        ? TextMuted
+                        : (e.Item.Selected ? TextPrimary : MapTextToken(e.Item.ForeColor));
+                }
+                base.OnRenderItemText(e);
+            }
+
+            protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+            {
+                e.ArrowColor = (e.Item != null && !e.Item.Enabled) ? TextMuted : TextSecondary;
+                base.OnRenderArrow(e);
+            }
+
+            protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                Rectangle r = e.ImageRectangle;
+                RectangleF box = new RectangleF(r.X + 1f, r.Y + 1f, Math.Max(12f, r.Width - 2f), Math.Max(12f, r.Height - 2f));
+                using (GraphicsPath gp = CreateRoundRect(box, 3.5f))
+                using (SolidBrush sb = new SolidBrush(AccentPrimary))
+                using (Pen checkPen = new Pen(Color.White, 1.7f))
+                {
+                    g.FillPath(sb, gp);
+                    checkPen.StartCap = LineCap.Round;
+                    checkPen.EndCap = LineCap.Round;
+                    g.DrawLine(checkPen, box.X + 3.2f, box.Y + box.Height * 0.52f, box.X + box.Width * 0.44f, box.Bottom - 3.6f);
+                    g.DrawLine(checkPen, box.X + box.Width * 0.44f, box.Bottom - 3.6f, box.Right - 2.8f, box.Y + 3.4f);
+                }
+            }
+        }
+
+        private static readonly DarkToolStripRenderer SharedMenuRenderer = new DarkToolStripRenderer();
+
+        public static void ApplyContextMenuTheme(ContextMenuStrip menu)
+        {
+            if (menu == null || menu.IsDisposed) return;
+            menu.Renderer = SharedMenuRenderer;
+            menu.BackColor = BgSurface;
+            menu.ForeColor = TextPrimary;
+            menu.Font = Ui(9F, FontStyle.Regular);
+            ApplyToolStripItemsTheme(menu.Items);
+        }
+
+        private static void ApplyToolStripItemsTheme(ToolStripItemCollection items)
+        {
+            if (items == null) return;
+            for (int i = 0; i < items.Count; i++)
+            {
+                ToolStripItem it = items[i];
+                if (it == null) continue;
+                it.BackColor = BgSurface;
+                it.ForeColor = it.ForeColor == AccentDanger || it.ForeColor == TextAccentDanger
+                    ? TextAccentDanger
+                    : TextPrimary;
+                ToolStripMenuItem mi = it as ToolStripMenuItem;
+                if (mi != null && mi.HasDropDownItems)
+                {
+                    if (mi.DropDown != null)
+                    {
+                        mi.DropDown.Renderer = SharedMenuRenderer;
+                        mi.DropDown.BackColor = BgSurface;
+                        mi.DropDown.ForeColor = TextPrimary;
+                    }
+                    ApplyToolStripItemsTheme(mi.DropDownItems);
+                }
+            }
         }
     }
 }

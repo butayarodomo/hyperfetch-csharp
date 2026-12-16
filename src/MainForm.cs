@@ -65,9 +65,6 @@ namespace HyperFetch
         private bool _sortAscending = true;
         private const int WM_CLIPBOARDUPDATE = 0x031D;
 
-        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
-
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
@@ -98,7 +95,15 @@ namespace HyperFetch
                 {
                     if (!this.IsDisposed && this.IsHandleCreated)
                     {
-                        try { this.BeginInvoke(new Action(ResumeTransientErroredItems)); } catch { }
+                        try
+                        {
+                            this.BeginInvoke(new Action(() =>
+                            {
+                                if (this.IsDisposed || this.Disposing) return;
+                                ResumeTransientErroredItems();
+                            }));
+                        }
+                        catch { }
                     }
                 });
             }
@@ -161,15 +166,19 @@ namespace HyperFetch
         {
             for (int i = 0; i < args.Length; i++)
             {
-                if ((args[i] == "/d" || args[i] == "--url") && i + 1 < args.Length)
+                string a = args[i];
+                if (string.IsNullOrEmpty(a)) continue;
+                if ((string.Equals(a, "/d", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(a, "-d", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(a, "--url", StringComparison.OrdinalIgnoreCase)) && i + 1 < args.Length)
                 {
                     EnqueueCapturedDownloadAsync(new CapturePayload { url = args[i + 1] }, _config.ShowProgressDialogOnCapture, true, null, null, null);
                     break;
                 }
-                else if (args[i].StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                         args[i].StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                else if (a.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         a.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 {
-                    EnqueueCapturedDownloadAsync(new CapturePayload { url = args[i] }, _config.ShowProgressDialogOnCapture, true, null, null, null);
+                    EnqueueCapturedDownloadAsync(new CapturePayload { url = a }, _config.ShowProgressDialogOnCapture, true, null, null, null);
                     break;
                 }
             }
@@ -246,10 +255,7 @@ namespace HyperFetch
             _txtSearch.Font = DarkTheme.Ui(9F, FontStyle.Regular);
             _txtSearch.BackColor = DarkTheme.BgCanvas;
             _txtSearch.ForeColor = DarkTheme.TextPrimary;
-            _txtSearch.HandleCreated += (s, e) =>
-            {
-                try { SendMessage(_txtSearch.Handle, 0x1501, (IntPtr)1, "Search in the List"); } catch { }
-            };
+            DarkTheme.SetCueBanner(_txtSearch, "Search in the List");
             _txtSearch.GotFocus += (s, e) => { searchPill.HasFocusHighlight = true; searchPill.Invalidate(); };
             _txtSearch.LostFocus += (s, e) => { searchPill.HasFocusHighlight = false; searchPill.Invalidate(); };
             _txtSearch.TextChanged += (s, e) =>
@@ -544,8 +550,9 @@ namespace HyperFetch
             _rowMenu.Items.Add(new ToolStripSeparator());
             _rowMenu.Items.Add("Open folder", null, (s, e) => OpenSelectedFolder());
             _rowMenu.Items.Add("Remove...", null, (s, e) => DeleteSelected());
-            _rowMenu.Items.Add("Clear Completed", null, (s, e) => ClearByStatus("Completed"));
-            _rowMenu.Items.Add("Clear Failed", null, (s, e) => ClearByStatus("Error"));
+            _rowMenu.Items.Add("Clear Completed", null, (s, e) => ClearByStatus(DownloadStatus.Completed));
+            _rowMenu.Items.Add("Clear Failed", null, (s, e) => ClearByStatus(DownloadStatus.Error));
+            DarkTheme.ApplyContextMenuTheme(_rowMenu);
             _lvDownloads.ContextMenuStrip = _rowMenu;
 
             listHost.Controls.Add(_lvDownloads);
@@ -585,9 +592,9 @@ namespace HyperFetch
             for (int i = 0; i < sels.Count; i++)
             {
                 DownloadItem sel = sels[i];
-                if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
+                if (sel != null && sel.Status != DownloadStatus.Completed && sel.Status != DownloadStatus.Verifying)
                 {
-                    StartOrResumeItem(sel);
+                    QueueOrStartItem(sel);
                     startedAny = true;
                 }
             }
@@ -599,13 +606,15 @@ namespace HyperFetch
                 for (int i = 0; i < _items.Count; i++)
                 {
                     DownloadItem it = _items[i];
-                    if (it != null && (it.Status == "Paused" || it.Status == "Error"))
+                    if (it != null && (it.Status == DownloadStatus.Paused || it.Status == DownloadStatus.Error))
                     {
-                        it.Status = "Queued";
+                        it.PausedByScheduler = false;
+                        it.Status = DownloadStatus.Queued;
                         anyQueued = true;
                     }
-                    else if (it != null && it.Status == "Queued")
+                    else if (it != null && it.Status == DownloadStatus.Queued)
                     {
+                        it.PausedByScheduler = false;
                         anyQueued = true;
                     }
                 }
@@ -634,6 +643,7 @@ namespace HyperFetch
             ToolStripMenuItem customItem = new ToolStripMenuItem(customLabel, null, (s, e) => ShowCustomSpeedDialog());
             customItem.Checked = !isPreset && _config.SpeedLimitKbps > 0;
             menu.Items.Add(customItem);
+            DarkTheme.ApplyContextMenuTheme(menu);
             return menu;
         }
 
@@ -690,6 +700,9 @@ namespace HyperFetch
             if (_picBrand != null)
             {
                 _picBrand.BackColor = DarkTheme.BgCanvas;
+                Image oldLogo = _picBrand.Image;
+                _picBrand.Image = IconFactory.RenderLogoBitmap(26, DarkTheme.BgCanvas, DarkTheme.AccentCyan);
+                if (oldLogo != null) oldLogo.Dispose();
             }
 
             DarkTheme.ApplyThemeToControlTree(this);
@@ -716,7 +729,24 @@ namespace HyperFetch
             {
                 _lvDownloads.BackColor = DarkTheme.BgCanvas;
             }
+            if (_lblServerStatus != null)
+            {
+                _lblServerStatus.BackColor = DarkTheme.BgSurface;
+                _lblServerStatus.ForeColor = !_registerBridge
+                    ? DarkTheme.TextMuted
+                    : (_apiServer != null ? DarkTheme.TextAccentSuccess : DarkTheme.TextAccentDanger);
+            }
+            DarkTheme.ApplyContextMenuTheme(_rowMenu);
+            DarkTheme.ApplyContextMenuTheme(_speedMenu);
+            DarkTheme.ApplyContextMenuTheme(_trayMenu);
             foreach (KeyValuePair<string, DownloadProgressForm> kv in _openDialogs)
+            {
+                if (kv.Value != null && !kv.Value.IsDisposed)
+                {
+                    DarkTheme.ApplyThemeToControlTree(kv.Value);
+                }
+            }
+            foreach (KeyValuePair<string, CaptureConfirmDialog> kv in _openCaptureDialogs)
             {
                 if (kv.Value != null && !kv.Value.IsDisposed)
                 {
@@ -754,6 +784,7 @@ namespace HyperFetch
 
             _trayMenu.Items.Add(new ToolStripSeparator());
             _trayMenu.Items.Add("Exit Hyperfetch", null, (s, e) => ExitApplication());
+            DarkTheme.ApplyContextMenuTheme(_trayMenu);
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = IconFactory.CreateSizedAppIcon(Math.Max(16, SystemInformation.SmallIconSize.Width), false);
@@ -813,7 +844,7 @@ namespace HyperFetch
             {
                 try
                 {
-                    ExtensionRegistrar.InstallAndRegisterAll(StorageManager.BaseAppDir);
+                    ExtensionRegistrar.InstallAndRegisterAll(StorageManager.BaseAppDir, true);
                 }
                 catch { }
             });
@@ -858,15 +889,16 @@ namespace HyperFetch
                     batch =>
                     {
                         _bridgeDispatcher.DispatchOrQueue(this, () => HandleBridgeBatchCapture(batch));
-                    });
+                    },
+                    () => _config.ExcludedHosts);
                 _apiServer.Start();
                 _lblServerStatus.Text = "● Bridge 127.0.0.1:" + _config.ServerPort;
-                _lblServerStatus.ForeColor = DarkTheme.AccentSuccess;
+                _lblServerStatus.ForeColor = DarkTheme.TextAccentSuccess;
             }
             catch (Exception ex)
             {
                 _lblServerStatus.Text = "Bridge error: " + ex.Message;
-                _lblServerStatus.ForeColor = DarkTheme.AccentDanger;
+                _lblServerStatus.ForeColor = DarkTheme.TextAccentDanger;
             }
         }
 
@@ -1092,6 +1124,10 @@ namespace HyperFetch
                 {
                     RestoreFromTray();
                 }
+                else if (action.Equals("quit", StringComparison.OrdinalIgnoreCase))
+                {
+                    ExitApplication();
+                }
                 return;
             }
 
@@ -1103,15 +1139,26 @@ namespace HyperFetch
             }
             else if (action == "pause")
             {
-                if (target.Status != "Verifying")
+                if (target.Status != DownloadStatus.Verifying)
                 {
+                    target.PausedByScheduler = false;
                     DownloadRunner r;
-                    if (_runners.TryGetValue(target.Id, out r)) { r.Pause(); }
+                    if (_runners.TryGetValue(target.Id, out r))
+                    {
+                        r.Pause();
+                    }
+                    else if (target.Status != DownloadStatus.Completed)
+                    {
+                        target.Status = DownloadStatus.Paused;
+                        target.SpeedBps = 0;
+                        SaveDownloadsSnapshotAsync(true);
+                    }
                 }
             }
             else if (action == "resume")
             {
-                if (target.Status != "Completed" && target.Status != "Verifying") StartOrResumeItem(target);
+                if (target.Status != DownloadStatus.Completed && target.Status != DownloadStatus.Verifying)
+                    QueueOrStartItem(target);
             }
             else if (action == "delete")
             {
@@ -1187,6 +1234,7 @@ namespace HyperFetch
                     payload,
                     _config.BaseDownloadDir,
                     _config.DefaultConnections,
+                    _config,
                     (dlg, updatedPayload, saveDir, conns, startNow, autoNextTime) =>
                     {
                         if (autoNextTime)
@@ -1274,6 +1322,7 @@ namespace HyperFetch
                 return completedDup;
             }
 
+            bool isHls = HlsPlaylistParser.IsHlsUrl(cleanUrl);
             string fileName = payload.fileName;
             if (string.IsNullOrWhiteSpace(fileName))
             {
@@ -1283,6 +1332,13 @@ namespace HyperFetch
                     : "download.bin";
             }
             fileName = FormatUtils.SanitizeFileName(fileName);
+            if (isHls &&
+                (fileName.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
+                 fileName.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase)))
+            {
+                string hlsStem = Path.GetFileNameWithoutExtension(fileName);
+                fileName = (string.IsNullOrWhiteSpace(hlsStem) ? "stream" : hlsStem) + ".ts";
+            }
             string category = FormatUtils.GetCategory(fileName, _config);
             string catFolder = !string.IsNullOrWhiteSpace(customSaveDir)
                 ? customSaveDir.Trim()
@@ -1316,7 +1372,7 @@ namespace HyperFetch
                 TotalBytes = payload.fileSize > 0 ? payload.fileSize : 0,
                 MaxConnections = connectionsOverride.HasValue ? Math.Max(1, Math.Min(32, connectionsOverride.Value)) : _config.DefaultConnections,
                 UsePartFile = _config.UseTempPartFile,
-                IsHlsStream = HlsPlaylistParser.IsHlsUrl(cleanUrl)
+                IsHlsStream = isHls
             };
 
             if (!string.IsNullOrWhiteSpace(payload.referer))
@@ -1468,7 +1524,10 @@ namespace HyperFetch
                 using (ShareFilePickerDialog picker = new ShareFilePickerDialog(resolution))
                 {
                     if (picker.ShowDialog(this) != DialogResult.OK || picker.SelectedFiles.Count == 0)
+                    {
+                        UpdateBottomInspector();
                         return null;
+                    }
                     chosen = picker.SelectedFiles;
                     if (picker.CreateFolderSubdir && !string.IsNullOrWhiteSpace(resolution.FolderName))
                     {
@@ -1544,12 +1603,16 @@ namespace HyperFetch
             try
             {
                 if (IsDisposed || !IsHandleCreated) return;
+                IShareResolver matched = ShareResolverRegistry.TryGetResolver(shareUrl);
+                string providerName = matched != null && !string.IsNullOrEmpty(matched.Name) ? matched.Name : "Share";
                 BeginInvoke((Action)delegate
                 {
+                    if (IsDisposed || Disposing) return;
+                    UpdateBottomInspector();
                     MessageBox.Show(
                         this,
                         message,
-                        "Gofile share could not be resolved",
+                        providerName + " link could not be resolved",
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Warning);
                 });
@@ -1587,10 +1650,11 @@ namespace HyperFetch
                 DownloadItem next = null;
                 lock (_items)
                 {
-                    for (int i = 0; i < _items.Count; i++)
+                    // Iterate from tail (oldest inserted) to head (newest at index 0) so equal-priority items run FIFO.
+                    for (int i = _items.Count - 1; i >= 0; i--)
                     {
                         DownloadItem cand = _items[i];
-                        if (cand == null || cand.Status != "Queued" || _runners.ContainsKey(cand.Id)) continue;
+                        if (cand == null || cand.Status != DownloadStatus.Queued || _runners.ContainsKey(cand.Id)) continue;
                         if (next == null || cand.Priority > next.Priority)
                         {
                             next = cand;
@@ -1657,10 +1721,11 @@ namespace HyperFetch
                             {
                                 this.BeginInvoke(new Action(() =>
                                 {
+                                    if (this.IsDisposed || this.Disposing) return;
                                     DownloadItem stillPresent = FindItem(x => x.Id == item.Id);
-                                    if (stillPresent != null && stillPresent.Status != "Completed" && stillPresent.Status != "Verifying")
+                                    if (stillPresent != null && stillPresent.Status != DownloadStatus.Completed && stillPresent.Status != DownloadStatus.Verifying)
                                     {
-                                        StartOrResumeItem(stillPresent);
+                                        QueueOrStartItem(stillPresent);
                                     }
                                 }));
                             }
@@ -1680,7 +1745,7 @@ namespace HyperFetch
             DownloadRunner runner = null;
             runner = new DownloadRunner(item, updated =>
             {
-                bool terminalOrPaused = (updated.Status != "Downloading" && updated.Status != "Connecting" && updated.Status != "Verifying");
+                bool terminalOrPaused = (updated.Status != DownloadStatus.Downloading && updated.Status != DownloadStatus.Connecting && updated.Status != DownloadStatus.Verifying);
                 if (terminalOrPaused)
                 {
                     if (((ICollection<KeyValuePair<string, DownloadRunner>>)_runners).Remove(
@@ -1690,11 +1755,20 @@ namespace HyperFetch
                     }
                     if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
                     {
-                        try { this.BeginInvoke(new Action(PumpDownloadQueue)); } catch { }
+                        try
+                        {
+                            this.BeginInvoke(new Action(() =>
+                            {
+                                if (this.IsDisposed || this.Disposing) return;
+                                PumpDownloadQueue();
+                            }));
+                        }
+                        catch { }
                     }
                 }
-                if (updated.Status == "Completed")
+                if (updated.Status == DownloadStatus.Completed && !updated.PostActionsCompleted)
                 {
+                    updated.PostActionsCompleted = true;
                     PostDownloadRunner.RunPostDownloadAsync(updated, _config, changed =>
                     {
                         _tableDirty = true;
@@ -1715,7 +1789,11 @@ namespace HyperFetch
                     {
                         try
                         {
-                            this.BeginInvoke(new Action(() => ShowDownloadProgressWindow(updated)));
+                            this.BeginInvoke(new Action(() =>
+                            {
+                                if (this.IsDisposed || this.Disposing) return;
+                                ShowDownloadProgressWindow(updated);
+                            }));
                         }
                         catch { }
                     }
@@ -1723,34 +1801,68 @@ namespace HyperFetch
                 _tableDirty = true;
                 if (terminalOrPaused)
                 {
-                    SaveDownloadsSnapshot();
+                    SaveDownloadsSnapshotAsync(true);
                 }
-                else if (updated.Status == "Downloading" || updated.Status == "Verifying")
+                else if (updated.Status == DownloadStatus.Downloading || updated.Status == DownloadStatus.Verifying)
                 {
                     SaveDownloadsSnapshotAsync(false);
                 }
             });
 
-            item.Status = "Connecting";
+            item.PausedByScheduler = false;
+            item.Status = DownloadStatus.Connecting;
             _runners[item.Id] = runner;
             runner.Start();
             _tableDirty = true;
         }
 
+        private void QueueOrStartItem(DownloadItem item)
+        {
+            if (item == null || item.Status == DownloadStatus.Completed || item.Status == DownloadStatus.Verifying) return;
+            item.PausedByScheduler = false;
+            int cap = Math.Max(1, _config != null && _config.MaxConcurrentDownloads > 0 ? _config.MaxConcurrentDownloads : 3);
+            bool allowSched = true;
+            int schedLimit;
+            if (_config != null) DownloadScheduler.Evaluate(_config, DateTime.Now, out allowSched, out schedLimit);
+            if (!allowSched || (_runners.Count >= cap && !_runners.ContainsKey(item.Id)))
+            {
+                item.Status = DownloadStatus.Queued;
+                item.SpeedBps = 0;
+                _tableDirty = true;
+                SaveDownloadsSnapshotAsync(true);
+                if (allowSched) PumpDownloadQueue();
+                return;
+            }
+            StartOrResumeItem(item);
+        }
+
         private void TogglePauseResume(DownloadItem item)
         {
-            if (item == null || item.Status == "Verifying") return;
+            if (item == null || item.Status == DownloadStatus.Verifying) return;
             DownloadRunner runner;
             if (_runners.TryGetValue(item.Id, out runner) && runner.IsRunning)
             {
                 if (!runner.PauseRequested)
+                {
+                    item.PausedByScheduler = false;
                     runner.Pause();
+                }
                 else
-                    StartOrResumeItem(item);
+                {
+                    QueueOrStartItem(item);
+                }
             }
-            else if (item.Status != "Completed")
+            else if (item.Status == DownloadStatus.Queued)
             {
-                StartOrResumeItem(item);
+                item.PausedByScheduler = false;
+                item.Status = DownloadStatus.Paused;
+                item.SpeedBps = 0;
+                _tableDirty = true;
+                SaveDownloadsSnapshotAsync(true);
+            }
+            else if (item.Status != DownloadStatus.Completed)
+            {
+                QueueOrStartItem(item);
             }
         }
 
@@ -1911,13 +2023,23 @@ namespace HyperFetch
                         : string.Format("{0} / {1}", FormatUtils.FormatBytes(d.DownloadedBytes), FormatUtils.FormatBytes(d.TotalBytes)))
                     : FormatUtils.FormatBytes(d.DownloadedBytes);
                 string speedStr = FormatUtils.FormatSpeed(d.SpeedBps);
-                string etaStr = d.Status == "Completed"
+                string etaFmt = FormatUtils.FormatEta(rem, d.SpeedBps);
+                string etaStr = d.Status == DownloadStatus.Completed
                     ? ""
-                    : (d.Status == "Verifying"
+                    : (d.Status == DownloadStatus.Verifying
                         ? "Checking..."
-                        : (d.SpeedBps > 1.0 ? FormatUtils.FormatEta(rem, d.SpeedBps) + " left" : ""));
+                        : (d.SpeedBps > 1.0 && etaFmt != "--" ? etaFmt + " left" : ""));
                 List<SegmentState> segSnap = DarkTheme.SnapshotSegments(d);
-                string segStr = segSnap.Count + "/" + d.MaxConnections;
+                int maxConn = Math.Max(1, d.MaxConnections);
+                string segStr;
+                if (segSnap.Count > 0)
+                    segStr = segSnap.Count + "/" + Math.Max(segSnap.Count, maxConn);
+                else if (d.Status == DownloadStatus.Completed)
+                    segStr = d.SupportsRange ? (maxConn + "/" + maxConn) : "1/1";
+                else if (!d.SupportsRange || d.IsHlsStream)
+                    segStr = "1/1";
+                else
+                    segStr = "0/" + maxConn;
 
                 SetSubItem(row, 0, d.FileName);
                 SetSubItem(row, 1, sizeStr);
@@ -1992,19 +2114,41 @@ namespace HyperFetch
                 }
             }
 
-            if (_registerBridge && _config != null && _config.SchedulerEnabled)
+            if (_registerBridge && _config != null)
             {
                 bool allowSched;
                 int schedCap;
                 DownloadScheduler.Evaluate(_config, DateTime.Now, out allowSched, out schedCap);
-                if (!allowSched && activeCount > 0)
+                if (GlobalSpeedLimiter.LimitKbps != schedCap)
+                    GlobalSpeedLimiter.SetLimitKbps(schedCap);
+
+                if (_config.SchedulerEnabled)
                 {
-                    PauseAll();
-                }
-                else if (allowSched && queuedCount > 0)
-                {
-                    if (schedCap != GlobalSpeedLimiter.LimitKbps) GlobalSpeedLimiter.SetLimitKbps(schedCap);
-                    PumpDownloadQueue();
+                    if (!allowSched && activeCount > 0)
+                    {
+                        PauseActiveForScheduler();
+                    }
+                    else if (allowSched)
+                    {
+                        bool wokeScheduled = false;
+                        lock (_items)
+                        {
+                            for (int i = 0; i < _items.Count; i++)
+                            {
+                                DownloadItem sit = _items[i];
+                                if (sit != null && sit.PausedByScheduler && sit.Status == DownloadStatus.Paused)
+                                {
+                                    sit.PausedByScheduler = false;
+                                    sit.Status = DownloadStatus.Queued;
+                                    wokeScheduled = true;
+                                }
+                            }
+                        }
+                        if (wokeScheduled || queuedCount > 0)
+                        {
+                            PumpDownloadQueue();
+                        }
+                    }
                 }
             }
 
@@ -2135,8 +2279,8 @@ namespace HyperFetch
             List<DownloadItem> sels = GetSelectedDownloads();
             foreach (DownloadItem sel in sels)
             {
-                if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
-                    StartOrResumeItem(sel);
+                if (sel != null && sel.Status != DownloadStatus.Completed && sel.Status != DownloadStatus.Verifying)
+                    QueueOrStartItem(sel);
             }
         }
 
@@ -2146,8 +2290,9 @@ namespace HyperFetch
             if (sels.Count == 0) return;
             foreach (DownloadItem sel in sels)
             {
-                if (sel != null && sel.Status != "Completed" && sel.Status != "Verifying")
+                if (sel != null && sel.Status != DownloadStatus.Completed && sel.Status != DownloadStatus.Verifying)
                 {
+                    sel.PausedByScheduler = false;
                     DownloadRunner runner;
                     if (_runners.TryGetValue(sel.Id, out runner))
                     {
@@ -2155,7 +2300,7 @@ namespace HyperFetch
                     }
                     else
                     {
-                        sel.Status = "Paused";
+                        sel.Status = DownloadStatus.Paused;
                         sel.SpeedBps = 0;
                     }
                 }
@@ -2164,8 +2309,35 @@ namespace HyperFetch
             RefreshDownloadTable();
         }
 
+        private void PauseActiveForScheduler()
+        {
+            foreach (KeyValuePair<string, DownloadRunner> kv in _runners)
+            {
+                DownloadItem target = FindItem(x => x.Id == kv.Key);
+                if (target != null) target.PausedByScheduler = true;
+                kv.Value.Pause();
+            }
+            SaveDownloadsSnapshotAsync(true);
+            if (!this.IsDisposed && !this.Disposing)
+                RefreshDownloadTable();
+        }
+
         private void PauseAll()
         {
+            lock (_items)
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    DownloadItem it = _items[i];
+                    if (it == null) continue;
+                    it.PausedByScheduler = false;
+                    if (it.Status == DownloadStatus.Queued)
+                    {
+                        it.Status = DownloadStatus.Paused;
+                        it.SpeedBps = 0;
+                    }
+                }
+            }
             foreach (KeyValuePair<string, DownloadRunner> kv in _runners)
             {
                 kv.Value.Pause();
@@ -2322,6 +2494,7 @@ namespace HyperFetch
                     {
                         this.BeginInvoke((Action)delegate
                         {
+                            if (this.IsDisposed || this.Disposing) return;
                             SaveDownloadsSnapshotAsync(true);
                             MessageBox.Show(
                                 this,
@@ -2542,6 +2715,21 @@ namespace HyperFetch
         {
             using (OptionsDialog dlg = new OptionsDialog(_config))
             {
+                dlg.OnQueueUpdateDownload = (setupUrl, expectedSha256) =>
+                {
+                    EnqueueCapturedDownloadAsync(
+                        new CapturePayload
+                        {
+                            url = setupUrl,
+                            hash = !string.IsNullOrEmpty(expectedSha256) ? ("sha256:" + expectedSha256) : null
+                        },
+                        true,
+                        true,
+                        null,
+                        _config.DefaultConnections,
+                        null,
+                        true);
+                };
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
                     ApplySpeedLimit(dlg.NewSpeedLimitKbps);
@@ -2563,16 +2751,15 @@ namespace HyperFetch
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!_allowExit &&
-                (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.TaskManagerClosing))
+            if (!_allowExit && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 this.Hide();
                 return;
             }
-            if (!_allowExit && e.CloseReason == CloseReason.WindowsShutDown)
+            if (!_allowExit && (e.CloseReason == CloseReason.WindowsShutDown || e.CloseReason == CloseReason.TaskManagerClosing))
             {
-                PauseAll();
+                ShutdownRuntime();
             }
             base.OnFormClosing(e);
         }
@@ -2590,6 +2777,7 @@ namespace HyperFetch
             _shutdownDone = true;
 
             PauseAll();
+            SaveDownloadsSnapshot();
             List<DownloadRunner> runnersSnap = new List<DownloadRunner>(_runners.Values);
             _runners.Clear();
             foreach (DownloadRunner r in runnersSnap)

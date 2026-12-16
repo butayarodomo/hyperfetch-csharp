@@ -134,12 +134,9 @@ namespace HyperFetch
             {
                 try
                 {
-                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
-                    {
-                        if (Directory.Exists(txtDir.Text)) fbd.SelectedPath = txtDir.Text;
-                        if (fbd.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(fbd.SelectedPath))
-                            txtDir.Text = fbd.SelectedPath;
-                    }
+                    string picked = DarkTheme.BrowseForFolder(this, Directory.Exists(txtDir.Text) ? txtDir.Text : defFolder, "Select batch save folder");
+                    if (!string.IsNullOrEmpty(picked))
+                        txtDir.Text = picked;
                 }
                 catch { }
             };
@@ -172,6 +169,8 @@ namespace HyperFetch
             btnQueue.Click += (s, e) => submit(false);
             btnStart.Click += (s, e) => submit(true);
             btnCancel.Click += (s, e) => { this.DialogResult = DialogResult.Cancel; this.Close(); };
+
+            this.CancelButton = btnCancel;
 
             card.Controls.AddRange(new Control[]
             {
@@ -232,6 +231,7 @@ namespace HyperFetch
                 BackColor = DarkTheme.BgCanvas,
                 ForeColor = DarkTheme.TextPrimary
             };
+            DarkTheme.ApplyDarkScrollbars(chkList);
             if (resolution != null && resolution.Files != null)
             {
                 for (int i = 0; i < resolution.Files.Count; i++)
@@ -269,7 +269,13 @@ namespace HyperFetch
                 lblSummary.Text = cnt + " selected · " + FormatUtils.FormatBytes(total);
             };
             updateSummary();
-            chkList.ItemCheck += (s, e) => this.BeginInvoke(updateSummary);
+            chkList.ItemCheck += (s, e) =>
+            {
+                if (!this.IsDisposed && this.IsHandleCreated)
+                {
+                    try { this.BeginInvoke(updateSummary); } catch { }
+                }
+            };
 
             RoundedButton btnAll = DarkTheme.CreateRoundedActionButton("All", 412, 282, 70, 28, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Regular));
             btnAll.CornerRadius = 8;
@@ -323,6 +329,9 @@ namespace HyperFetch
                 this.Close();
             };
             btnCancel.Click += (s, e) => { this.DialogResult = DialogResult.Cancel; this.Close(); };
+
+            this.AcceptButton = btnOk;
+            this.CancelButton = btnCancel;
 
             card.Controls.AddRange(new Control[]
             {
@@ -433,12 +442,12 @@ namespace HyperFetch
                                     txtUrl.Text = match.DirectUrl;
                                     if (!string.IsNullOrEmpty(match.Referer)) txtRef.Text = match.Referer;
                                     if (!string.IsNullOrEmpty(match.Cookies)) txtCookie.Text = match.Cookies;
-                                    lblMsg.ForeColor = DarkTheme.AccentSuccess;
+                                    lblMsg.ForeColor = DarkTheme.TextAccentSuccess;
                                     lblMsg.Text = "Fresh direct link retrieved.";
                                 }
                                 else
                                 {
-                                    lblMsg.ForeColor = DarkTheme.AccentDanger;
+                                    lblMsg.ForeColor = DarkTheme.TextAccentDanger;
                                     lblMsg.Text = "Could not locate matching file in source share.";
                                 }
                             });
@@ -454,7 +463,7 @@ namespace HyperFetch
                                 {
                                     if (this.IsDisposed) return;
                                     btnAuto.Enabled = true;
-                                    lblMsg.ForeColor = DarkTheme.AccentDanger;
+                                    lblMsg.ForeColor = DarkTheme.TextAccentDanger;
                                     lblMsg.Text = ex.Message;
                                 });
                             }
@@ -481,6 +490,9 @@ namespace HyperFetch
                 this.Close();
             };
             btnCancel.Click += (s, e) => { this.DialogResult = DialogResult.Cancel; this.Close(); };
+
+            this.AcceptButton = btnApply;
+            this.CancelButton = btnCancel;
 
             card.Controls.AddRange(new Control[]
             {
@@ -657,12 +669,12 @@ namespace HyperFetch
                 string path = File.Exists(item.SavePath) ? item.SavePath : (File.Exists(item.PartFilePath) ? item.PartFilePath : null);
                 if (path == null)
                 {
-                    lblVerifyResult.ForeColor = DarkTheme.AccentDanger;
+                    lblVerifyResult.ForeColor = DarkTheme.TextAccentDanger;
                     lblVerifyResult.Text = "File does not exist on disk yet.";
                     return;
                 }
                 btnVerify.Enabled = false;
-                lblVerifyResult.ForeColor = DarkTheme.AccentPurple;
+                lblVerifyResult.ForeColor = DarkTheme.TextAccentPurple;
                 lblVerifyResult.Text = "Computing digest...";
                 HashExpectation exp = HashExpectation.Parse(txtExp.Text.Trim(), "user");
                 Task.Run(() =>
@@ -683,7 +695,7 @@ namespace HyperFetch
                                     vSha.Text = sha;
                                     btnCopySha.Enabled = true;
                                 }
-                                lblVerifyResult.ForeColor = ok ? DarkTheme.AccentSuccess : DarkTheme.AccentDanger;
+                                lblVerifyResult.ForeColor = ok ? DarkTheme.TextAccentSuccess : DarkTheme.TextAccentDanger;
                                 lblVerifyResult.Text = ok
                                     ? (exp != null ? "Verified OK (expected hash matches)." : "SHA-256 computed cleanly.")
                                     : (prob ?? "Verification failed.");
@@ -709,6 +721,9 @@ namespace HyperFetch
                 this.Close();
             };
             btnClose.Click += (s, e) => { this.DialogResult = DialogResult.Cancel; this.Close(); };
+
+            this.AcceptButton = btnSave;
+            this.CancelButton = btnClose;
 
             card.Controls.AddRange(new Control[]
             {
@@ -770,6 +785,7 @@ namespace HyperFetch
                 ForeColor = DarkTheme.TextPrimary,
                 BorderStyle = BorderStyle.FixedSingle
             };
+            DarkTheme.ApplyDarkScrollbars(lb);
 
             Action refreshList = () =>
             {
@@ -836,6 +852,7 @@ namespace HyperFetch
             RoundedButton btnOk = DarkTheme.CreateRoundedActionButton("Done", 452, 294, 110, 34, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
             btnOk.CornerRadius = 17;
             btnOk.Click += (s, e) => { this.DialogResult = DialogResult.OK; this.Close(); };
+            this.CancelButton = btnOk;
 
             card.Controls.AddRange(new Control[]
             {
@@ -854,7 +871,7 @@ namespace HyperFetch
         public ShutdownCountdownDialog(string actionName)
         {
             this.Text = "Scheduled Action - Hyperfetch";
-            this.Size = new Size(420, 178);
+            this.Size = new Size(480, 178);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -877,20 +894,24 @@ namespace HyperFetch
             {
                 Text = string.Format("Queue complete. Executing '{0}' in {1}s...", actionName, _secondsLeft),
                 Location = new Point(18, 24),
-                Size = new Size(344, 24),
+                Size = new Size(404, 24),
                 Font = DarkTheme.Display(10F, FontStyle.Bold),
-                ForeColor = DarkTheme.AccentWarn,
-                BackColor = DarkTheme.BgSurface
+                ForeColor = DarkTheme.TextAccentWarn,
+                BackColor = DarkTheme.BgSurface,
+                AutoEllipsis = true
             };
 
-            RoundedButton btnNow = DarkTheme.CreateRoundedActionButton("Execute Now", 18, 68, 128, 36, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
+            RoundedButton btnNow = DarkTheme.CreateRoundedActionButton("Execute Now", 18, 68, 134, 36, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
             btnNow.CornerRadius = 18;
             btnNow.Click += (s, e) => { this.DialogResult = DialogResult.OK; this.Close(); };
 
-            RoundedButton btnCancel = DarkTheme.CreateRoundedActionButton("Cancel", 252, 68, 110, 36, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Regular));
+            RoundedButton btnCancel = DarkTheme.CreateRoundedActionButton("Cancel", 312, 68, 110, 36, DarkTheme.BgElevated, DarkTheme.Ui(9F, FontStyle.Regular));
             btnCancel.CornerRadius = 18;
             btnCancel.ShowBorder = true;
             btnCancel.Click += (s, e) => { this.DialogResult = DialogResult.Cancel; this.Close(); };
+
+            this.AcceptButton = btnNow;
+            this.CancelButton = btnCancel;
 
             card.Controls.AddRange(new Control[] { _lblCount, btnNow, btnCancel });
 

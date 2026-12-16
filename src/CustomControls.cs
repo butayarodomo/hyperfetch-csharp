@@ -108,7 +108,8 @@ namespace HyperFetch
                 Math.Max(0, this.ClientSize.Width - pad.Horizontal),
                 Math.Max(0, this.ClientSize.Height - pad.Vertical));
 
-            TextFormatFlags flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+            bool multiLine = txt.IndexOf('\n') >= 0;
+            TextFormatFlags flags = TextFormatFlags.NoPrefix | (multiLine ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine);
             if (this.AutoEllipsis) flags |= TextFormatFlags.EndEllipsis;
 
             switch (this.TextAlign)
@@ -268,10 +269,56 @@ namespace HyperFetch
     {
         public const int FrameIntervalMs = 40;
         private static readonly Stopwatch _clock = Stopwatch.StartNew();
+        private static readonly List<Control> _subscribers = new List<Control>();
+        private static System.Windows.Forms.Timer _sharedTimer;
 
         public static double ElapsedSeconds
         {
             get { return _clock.Elapsed.TotalSeconds; }
+        }
+
+        public static void SetActive(Control ctrl, bool active)
+        {
+            if (ctrl == null) return;
+            if (active && !ctrl.IsDisposed && ctrl.Visible)
+            {
+                if (!_subscribers.Contains(ctrl))
+                    _subscribers.Add(ctrl);
+                if (_sharedTimer == null)
+                {
+                    _sharedTimer = new System.Windows.Forms.Timer();
+                    _sharedTimer.Interval = FrameIntervalMs;
+                    _sharedTimer.Tick += OnSharedTimerTick;
+                }
+                if (!_sharedTimer.Enabled)
+                    _sharedTimer.Start();
+            }
+            else
+            {
+                _subscribers.Remove(ctrl);
+                if (_subscribers.Count == 0 && _sharedTimer != null && _sharedTimer.Enabled)
+                {
+                    _sharedTimer.Stop();
+                }
+            }
+        }
+
+        private static void OnSharedTimerTick(object sender, EventArgs e)
+        {
+            for (int i = _subscribers.Count - 1; i >= 0; i--)
+            {
+                Control c = _subscribers[i];
+                if (c == null || c.IsDisposed || !c.Visible)
+                {
+                    _subscribers.RemoveAt(i);
+                    continue;
+                }
+                c.Invalidate();
+            }
+            if (_subscribers.Count == 0 && _sharedTimer != null && _sharedTimer.Enabled)
+            {
+                _sharedTimer.Stop();
+            }
         }
 
         public static string GetDots()
@@ -360,7 +407,6 @@ namespace HyperFetch
     {
         private double _value;
         private bool _isVerifying;
-        private System.Windows.Forms.Timer _animTimer;
 
         public double Value
         {
@@ -397,34 +443,7 @@ namespace HyperFetch
 
         private void UpdateAnimTimer()
         {
-            bool shouldRun = _isVerifying && this.Visible && !this.IsDisposed;
-            if (shouldRun)
-            {
-                if (_animTimer == null)
-                {
-                    _animTimer = new System.Windows.Forms.Timer();
-                    _animTimer.Interval = VerifyingAnimation.FrameIntervalMs;
-                    _animTimer.Tick += (s, e) =>
-                    {
-                        if (!this.IsDisposed && _isVerifying && this.Visible)
-                        {
-                            this.Invalidate();
-                        }
-                        else if (_animTimer != null)
-                        {
-                            _animTimer.Stop();
-                        }
-                    };
-                }
-                if (!_animTimer.Enabled)
-                {
-                    _animTimer.Start();
-                }
-            }
-            else if (_animTimer != null && _animTimer.Enabled)
-            {
-                _animTimer.Stop();
-            }
+            VerifyingAnimation.SetActive(this, _isVerifying && this.Visible && !this.IsDisposed);
         }
 
         protected override void OnVisibleChanged(EventArgs e)
@@ -435,11 +454,9 @@ namespace HyperFetch
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _animTimer != null)
+            if (disposing)
             {
-                _animTimer.Stop();
-                _animTimer.Dispose();
-                _animTimer = null;
+                VerifyingAnimation.SetActive(this, false);
             }
             base.Dispose(disposing);
         }
@@ -513,7 +530,6 @@ namespace HyperFetch
         private long _lastBucket = -1;
         private int _lastSegCount = -1;
         private int _lastActiveCount = -1;
-        private System.Windows.Forms.Timer _animTimer;
 
         private Bitmap _cachedStripBmp;
         private int _cachedStripW;
@@ -545,34 +561,7 @@ namespace HyperFetch
 
         private void UpdateAnimTimer()
         {
-            bool shouldRun = IsItemVerifying() && this.Visible && !this.IsDisposed;
-            if (shouldRun)
-            {
-                if (_animTimer == null)
-                {
-                    _animTimer = new System.Windows.Forms.Timer();
-                    _animTimer.Interval = VerifyingAnimation.FrameIntervalMs;
-                    _animTimer.Tick += (s, e) =>
-                    {
-                        if (!this.IsDisposed && this.Visible && IsItemVerifying())
-                        {
-                            this.Invalidate();
-                        }
-                        else if (_animTimer != null)
-                        {
-                            _animTimer.Stop();
-                        }
-                    };
-                }
-                if (!_animTimer.Enabled)
-                {
-                    _animTimer.Start();
-                }
-            }
-            else if (_animTimer != null && _animTimer.Enabled)
-            {
-                _animTimer.Stop();
-            }
+            VerifyingAnimation.SetActive(this, IsItemVerifying() && this.Visible && !this.IsDisposed);
         }
 
         protected override void OnVisibleChanged(EventArgs e)
@@ -585,12 +574,7 @@ namespace HyperFetch
         {
             if (disposing)
             {
-                if (_animTimer != null)
-                {
-                    _animTimer.Stop();
-                    _animTimer.Dispose();
-                    _animTimer = null;
-                }
+                VerifyingAnimation.SetActive(this, false);
                 if (_cachedStripBmp != null)
                 {
                     _cachedStripBmp.Dispose();
@@ -720,15 +704,17 @@ namespace HyperFetch
             using (Graphics sg = Graphics.FromImage(_cachedStripBmp))
             {
                 sg.Clear(DarkTheme.BgElevated);
-                Color greenSeg = Color.FromArgb(40, 198, 74);
-                Color activeSeg = Color.FromArgb(174, 198, 36);
+                Color completedSeg = Color.FromArgb(40, 198, 74);
+                Color receivingSeg = DarkTheme.AccentCyan;
+                Color activeTipSeg = Color.FromArgb(245, 183, 49);
 
                 List<SegmentState> snapshot = DarkTheme.SnapshotSegments(_item);
                 if (_item != null && _item.TotalBytes > 0 && snapshot.Count > 0)
                 {
                     long total = _item.TotalBytes;
-                    using (SolidBrush fillBrush = new SolidBrush(greenSeg))
-                    using (SolidBrush activeTipBrush = new SolidBrush(activeSeg))
+                    using (SolidBrush completedBrush = new SolidBrush(completedSeg))
+                    using (SolidBrush receivingBrush = new SolidBrush(receivingSeg))
+                    using (SolidBrush activeTipBrush = new SolidBrush(activeTipSeg))
                     using (Pen splitPen = new Pen(DarkTheme.BgCanvas, 1.5f))
                     {
                         for (int i = 0; i < snapshot.Count; i++)
@@ -739,13 +725,13 @@ namespace HyperFetch
                             float w = Math.Max(0f, xCur - xStart);
                             if (w >= 0.5f)
                             {
-                                SolidBrush segB = (seg.Status == "Receiving" && w < (float)((double)seg.TotalBytes / total * bw) * 0.45f)
-                                    ? activeTipBrush
-                                    : fillBrush;
-                                sg.FillRectangle(segB, xStart, 0f, w, bh);
-                                if (seg.Status == "Receiving" && segB == fillBrush)
+                                bool segDone = seg.Status == SegmentStatus.Completed || seg.CurrentByte > seg.EndByte;
+                                SolidBrush bodyBrush = segDone ? completedBrush : receivingBrush;
+                                sg.FillRectangle(bodyBrush, xStart, 0f, w, bh);
+                                if (!segDone && seg.Status == SegmentStatus.Receiving)
                                 {
-                                    sg.FillRectangle(activeTipBrush, Math.Max(xStart, xCur - 5f), 0f, Math.Min(5f, w), bh);
+                                    float tipW = Math.Min(5f, w);
+                                    sg.FillRectangle(activeTipBrush, Math.Max(xStart, xCur - tipW), 0f, tipW, bh);
                                 }
                             }
                             if (seg.StartByte > 0)
@@ -755,9 +741,9 @@ namespace HyperFetch
                         }
                     }
                 }
-                else if (_item != null && _item.Status == "Completed")
+                else if (_item != null && _item.Status == DownloadStatus.Completed)
                 {
-                    using (SolidBrush fillBrush = new SolidBrush(greenSeg))
+                    using (SolidBrush fillBrush = new SolidBrush(completedSeg))
                     {
                         sg.FillRectangle(fillBrush, 0, 0, bw, bh);
                     }
@@ -936,6 +922,7 @@ namespace HyperFetch
     {
         public const int HeaderHeightPx = 36;
         public const int RowHeightPx = 44;
+        private const int ScrollbarGutterPx = 12;
 
         private int HeaderHeight { get { return ProgressColumnIndex == -1 ? 32 : HeaderHeightPx; } }
         private int RowHeight { get { return ProgressColumnIndex == -1 ? 30 : RowHeightPx; } }
@@ -951,7 +938,6 @@ namespace HyperFetch
         private long _lastClickTickMs = -10000;
         private readonly Stopwatch _clickClock = Stopwatch.StartNew();
         private readonly ToolTip _tip = new ToolTip();
-        private System.Windows.Forms.Timer _verifyingAnimTimer;
         private int _selectionAnchor = -1;
         private string _tipText = "";
         private int _tipMeasRow = -1;
@@ -1026,12 +1012,7 @@ namespace HyperFetch
         {
             if (disposing)
             {
-                if (_verifyingAnimTimer != null)
-                {
-                    _verifyingAnimTimer.Stop();
-                    _verifyingAnimTimer.Dispose();
-                    _verifyingAnimTimer = null;
-                }
+                VerifyingAnimation.SetActive(this, false);
                 _tip.Dispose();
             }
             base.Dispose(disposing);
@@ -1058,48 +1039,13 @@ namespace HyperFetch
 
         private void SyncVerifyingTimer(bool anyVerifying)
         {
-            bool shouldRun = anyVerifying && this.Visible && !this.IsDisposed;
-            if (shouldRun)
-            {
-                if (_verifyingAnimTimer == null)
-                {
-                    _verifyingAnimTimer = new System.Windows.Forms.Timer();
-                    _verifyingAnimTimer.Interval = VerifyingAnimation.FrameIntervalMs;
-                    _verifyingAnimTimer.Tick += (s, e) =>
-                    {
-                        if (!this.IsDisposed && this.Visible && HasVerifyingRow())
-                        {
-                            this.Invalidate();
-                        }
-                        else if (_verifyingAnimTimer != null)
-                        {
-                            _verifyingAnimTimer.Stop();
-                        }
-                    };
-                }
-                if (!_verifyingAnimTimer.Enabled)
-                {
-                    _verifyingAnimTimer.Start();
-                }
-            }
-            else if (_verifyingAnimTimer != null && _verifyingAnimTimer.Enabled)
-            {
-                _verifyingAnimTimer.Stop();
-            }
+            VerifyingAnimation.SetActive(this, anyVerifying && this.Visible && !this.IsDisposed);
         }
 
         protected override void OnVisibleChanged(EventArgs e)
         {
             base.OnVisibleChanged(e);
-            if (!this.Visible)
-            {
-                if (_verifyingAnimTimer != null && _verifyingAnimTimer.Enabled)
-                    _verifyingAnimTimer.Stop();
-            }
-            else if (HasVerifyingRow())
-            {
-                SyncVerifyingTimer(true);
-            }
+            SyncVerifyingTimer(this.Visible && HasVerifyingRow());
         }
 
         public void BeginUpdate()
@@ -1152,7 +1098,7 @@ namespace HyperFetch
                 if (i != stretchIdx) fixedSum += Columns[i].BaseWidth;
             }
             if (this.ClientSize.Width <= 40) return;
-            int totalAvail = this.ClientSize.Width - (NeedsScrollbar() ? 12 : 4);
+            int totalAvail = this.ClientSize.Width - (NeedsScrollbar() ? ScrollbarGutterPx : 4);
             int stretchAvail = totalAvail - fixedSum;
             if (stretchAvail >= minStretch)
             {
@@ -1202,7 +1148,7 @@ namespace HyperFetch
         private int HitTestRow(Point pt)
         {
             if (pt.Y < HeaderHeight) return -1;
-            if (NeedsScrollbar() && pt.X >= this.ClientSize.Width - 14) return -1;
+            if (NeedsScrollbar() && pt.X >= this.ClientSize.Width - ScrollbarGutterPx) return -1;
             int idx = (pt.Y - HeaderHeight + _scrollOffset) / RowHeight;
             return (idx >= 0 && idx < Items.Count) ? idx : -1;
         }
@@ -1392,7 +1338,7 @@ namespace HyperFetch
             base.OnMouseDown(e);
             if (!this.Focused) this.Focus();
 
-            if (e.Button == MouseButtons.Left && NeedsScrollbar() && e.X >= this.ClientSize.Width - 14 && e.Y >= HeaderHeight)
+            if (e.Button == MouseButtons.Left && NeedsScrollbar() && e.X >= this.ClientSize.Width - ScrollbarGutterPx && e.Y >= HeaderHeight)
             {
                 int viewH = Math.Max(1, this.ClientSize.Height - HeaderHeight);
                 int contentH = Math.Max(1, Items.Count * RowHeight);
@@ -1508,7 +1454,8 @@ namespace HyperFetch
 
         protected override bool IsInputKey(Keys keyData)
         {
-            if (keyData == Keys.Up || keyData == Keys.Down || keyData == Keys.Enter || keyData == Keys.Home || keyData == Keys.End)
+            if (keyData == Keys.Up || keyData == Keys.Down || keyData == Keys.Enter ||
+                keyData == Keys.Home || keyData == Keys.End || keyData == Keys.PageUp || keyData == Keys.PageDown)
                 return true;
             return base.IsInputKey(keyData);
         }
@@ -1531,9 +1478,12 @@ namespace HyperFetch
                 if (Items[i].Selected) { cur = i; break; }
             }
 
+            int pageRows = Math.Max(1, (this.ClientSize.Height - HeaderHeight) / RowHeight);
             int target = -2;
             if (e.KeyCode == Keys.Down) target = Math.Min(Items.Count - 1, cur + 1);
-            else if (e.KeyCode == Keys.Up) target = Math.Max(0, cur - 1);
+            else if (e.KeyCode == Keys.Up) target = Math.Max(0, cur <= 0 ? 0 : cur - 1);
+            else if (e.KeyCode == Keys.PageDown) target = Math.Min(Items.Count - 1, Math.Max(0, cur) + pageRows);
+            else if (e.KeyCode == Keys.PageUp) target = Math.Max(0, (cur < 0 ? 0 : cur) - pageRows);
             else if (e.KeyCode == Keys.Home) target = 0;
             else if (e.KeyCode == Keys.End) target = Items.Count - 1;
             else if (e.KeyCode == Keys.Enter && cur >= 0)
@@ -1584,7 +1534,7 @@ namespace HyperFetch
             RecalculateColumnWidths();
 
             bool hasScroll = NeedsScrollbar();
-            int availW = Math.Max(40, this.ClientSize.Width - (hasScroll ? 12 : 2));
+            int availW = Math.Max(40, this.ClientSize.Width - (hasScroll ? ScrollbarGutterPx : 2));
             int colWidthSum = 0;
             for (int c = 0; c < Columns.Count; c++) colWidthSum += Columns[c].RenderWidth;
             int totalRowWidth = Math.Min(Math.Max(colWidthSum, 20), availW);
@@ -1677,9 +1627,9 @@ namespace HyperFetch
                                 Color fg = c == 0
                                     ? DarkTheme.TextPrimary
                                     : (isMainTable && c == 4 && !string.IsNullOrEmpty(cellText) && cellText != "-"
-                                        ? DarkTheme.AccentCyan
+                                        ? DarkTheme.TextAccentCyan
                                         : (isMainTable && c == 5 && (IsRowVerifying(item) || string.Equals(cellText, "Checking...", StringComparison.OrdinalIgnoreCase))
-                                            ? DarkTheme.AccentPurple
+                                            ? DarkTheme.TextAccentPurple
                                             : ((c == 7 || cellText == "-") ? DarkTheme.TextMuted : DarkTheme.TextSecondary)));
                                 Font cellFont = c == 0 ? DarkTheme.PaintFontRow : DarkTheme.PaintFontMetric;
                                 Rectangle textBounds = new Rectangle(cell.X + 10, cell.Y, Math.Max(0, cell.Width - 14), cell.Height);
@@ -1713,35 +1663,67 @@ namespace HyperFetch
             if (isMainTable)
             {
                 RectangleF chkHdr = new RectangleF(14f, (HeaderHeight - 4f) * 0.5f - 6.5f, 13f, 13f);
-                using (GraphicsPath cp = DarkTheme.CreateRoundRect(chkHdr, 3f))
-                using (Pen cpPen = new Pen(DarkTheme.TextMuted, 1.2f))
+                int selCount = 0;
+                for (int i = 0; i < Items.Count; i++)
                 {
-                    g.DrawPath(cpPen, cp);
+                    if (Items[i].Selected) selCount++;
+                }
+                bool allSelected = Items.Count > 0 && selCount == Items.Count;
+                bool someSelected = selCount > 0 && !allSelected;
+                using (GraphicsPath cp = DarkTheme.CreateRoundRect(chkHdr, 3f))
+                {
+                    if (allSelected || someSelected)
+                    {
+                        using (SolidBrush b = new SolidBrush(DarkTheme.AccentPrimary))
+                        {
+                            g.FillPath(b, cp);
+                        }
+                        using (Pen markPen = new Pen(Color.White, 1.6f))
+                        {
+                            markPen.StartCap = LineCap.Round;
+                            markPen.EndCap = LineCap.Round;
+                            if (allSelected)
+                            {
+                                g.DrawLine(markPen, chkHdr.X + 3.0f, chkHdr.Y + 6.8f, chkHdr.X + 5.6f, chkHdr.Y + 9.4f);
+                                g.DrawLine(markPen, chkHdr.X + 5.6f, chkHdr.Y + 9.4f, chkHdr.X + 10.0f, chkHdr.Y + 4.0f);
+                            }
+                            else
+                            {
+                                g.DrawLine(markPen, chkHdr.X + 3.2f, chkHdr.Y + 6.5f, chkHdr.Right - 3.2f, chkHdr.Y + 6.5f);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        using (Pen cpPen = new Pen(DarkTheme.TextMuted, 1.2f))
+                        {
+                            g.DrawPath(cpPen, cp);
+                        }
+                    }
                 }
             }
 
             int colX = 0;
             using (Pen sepPen = new Pen(DarkTheme.BorderSubtle, 1f))
-            using (Pen sortPen = new Pen(DarkTheme.TextMuted, 1.2f))
             {
                 for (int c = 0; c < Columns.Count; c++)
                 {
                     int cw = Columns[c].RenderWidth;
                     int leftPad = (c == 0 && isMainTable) ? 38 : 10;
+                    bool activeSort = isMainTable && (SortColumn == c);
 
                     if (c > 0)
                     {
                         g.DrawLine(sepPen, colX, 9, colX, HeaderHeight - 12);
                     }
 
-                    // Draw subtle sort arrows when column is wide enough
+                    // Draw dual sort arrows on wide columns, or a compact active sort arrow on narrow columns
                     if (isMainTable && cw >= 96)
                     {
                         float ax = colX + leftPad;
                         float ay = (HeaderHeight - 3f) * 0.5f;
-                        bool activeSort = (SortColumn == c);
-                        Color upCol = activeSort && SortAscending ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
-                        Color dnCol = activeSort && !SortAscending ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+                        Color upCol = activeSort && SortAscending ? DarkTheme.TextAccentCyan : DarkTheme.TextMuted;
+                        Color dnCol = activeSort && !SortAscending ? DarkTheme.TextAccentCyan : DarkTheme.TextMuted;
                         using (Pen upPen = new Pen(upCol, activeSort && SortAscending ? 1.6f : 1.2f))
                         using (Pen dnPen = new Pen(dnCol, activeSort && !SortAscending ? 1.6f : 1.2f))
                         {
@@ -1752,10 +1734,29 @@ namespace HyperFetch
                         }
                         leftPad += 9;
                     }
+                    else if (activeSort && cw >= 48)
+                    {
+                        float ax = colX + 6f;
+                        float ay = (HeaderHeight - 3f) * 0.5f;
+                        using (Pen actPen = new Pen(DarkTheme.TextAccentCyan, 1.6f))
+                        {
+                            if (SortAscending)
+                            {
+                                g.DrawLine(actPen, ax, ay + 1.5f, ax + 2.5f, ay - 1.5f);
+                                g.DrawLine(actPen, ax + 2.5f, ay - 1.5f, ax + 5f, ay + 1.5f);
+                            }
+                            else
+                            {
+                                g.DrawLine(actPen, ax, ay - 1.5f, ax + 2.5f, ay + 1.5f);
+                                g.DrawLine(actPen, ax + 2.5f, ay + 1.5f, ax + 5f, ay - 1.5f);
+                            }
+                        }
+                        leftPad = 14;
+                    }
 
                     Rectangle textRect = new Rectangle(colX + leftPad, 0, Math.Max(0, cw - leftPad - 4), HeaderHeight - 3);
                     TextRenderer.DrawText(g, Columns[c].Text, DarkTheme.PaintFontHeader, textRect,
-                        (isMainTable && SortColumn == c) ? DarkTheme.AccentOnSurface : DarkTheme.TextMuted,
+                        activeSort ? DarkTheme.AccentOnSurface : DarkTheme.TextMuted,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
                     colX += cw;
                 }
@@ -1777,15 +1778,6 @@ namespace HyperFetch
             }
 
             SyncVerifyingTimer(anyVerifying);
-        }
-
-        private static string FormatFriendlyCategory(string cat)
-        {
-            if (string.IsNullOrEmpty(cat)) return "Other";
-            if (cat.Equals("Programs", StringComparison.OrdinalIgnoreCase)) return "Apps";
-            if (cat.Equals("Documents", StringComparison.OrdinalIgnoreCase)) return "Document";
-            if (cat.Equals("General", StringComparison.OrdinalIgnoreCase)) return "Other";
-            return cat;
         }
 
         private static void PaintFileNameCell(Graphics g, Rectangle cell, LVItem item, string fileName, bool isSel)
@@ -1822,7 +1814,9 @@ namespace HyperFetch
 
             // 2. Category icon badge (22x22 rounded pill with semantic category tint)
             DownloadItem d = item.Tag as DownloadItem;
-            string cat = d != null ? d.Category : FormatUtils.GetCategory(fileName);
+            string cat = (d != null && !string.IsNullOrWhiteSpace(d.Category))
+                ? d.Category
+                : FormatUtils.GetCategory(fileName);
             RectangleF badgeRect = new RectangleF(cell.X + 35f, cell.Y + (cell.Height - 22f) * 0.5f, 22f, 22f);
             using (GraphicsPath bp = DarkTheme.CreateRoundRect(badgeRect, 6f))
             using (SolidBrush bb = new SolidBrush(DarkTheme.BgElevated))
@@ -1841,7 +1835,7 @@ namespace HyperFetch
                 Rectangle subRect = new Rectangle(textX, cell.Y + 24, textW, 16);
                 TextRenderer.DrawText(g, fileName, DarkTheme.PaintFontRow, nameRect, DarkTheme.TextPrimary,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
-                TextRenderer.DrawText(g, FormatFriendlyCategory(cat), DarkTheme.PaintFontSub, subRect, DarkTheme.TextMuted,
+                TextRenderer.DrawText(g, DarkTheme.GetCategoryShortSubtitle(cat), DarkTheme.PaintFontSub, subRect, DarkTheme.TextMuted,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
             }
             else
@@ -1884,7 +1878,7 @@ namespace HyperFetch
 
             Rectangle textRect = new Rectangle(cell.X + 10, cell.Y + 4, Math.Max(0, cell.Width - 20), 19);
             TextRenderer.DrawText(g, labelText, DarkTheme.PaintFontMetricSmall, textRect,
-                isDone ? DarkTheme.AccentSuccess : (isPaused ? DarkTheme.AccentPaused : DarkTheme.TextPrimary),
+                isDone ? DarkTheme.TextAccentSuccess : (isPaused ? DarkTheme.TextAccentWarn : DarkTheme.TextPrimary),
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.PreserveGraphicsClipping);
 
             RectangleF track = new RectangleF(cell.X + 10f, cell.Y + cell.Height - 13f, Math.Max(16f, cell.Width - 22f), 6f);
@@ -1941,12 +1935,12 @@ namespace HyperFetch
                 : (safe.Equals("Completed", StringComparison.OrdinalIgnoreCase) ? "Finished" : safe);
             Color state = DarkTheme.TextSecondary;
 
-            if (isVerifying) state = DarkTheme.AccentPurple;
+            if (isVerifying) state = DarkTheme.TextAccentPurple;
             else if (safe.StartsWith("Completed", StringComparison.OrdinalIgnoreCase) || safe.StartsWith("Finished", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.TextSecondary;
             else if (safe.StartsWith("Downloading", StringComparison.OrdinalIgnoreCase) || safe.StartsWith("Receiving", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentOnSurface;
             else if (safe.StartsWith("Connecting", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentOnSurface;
-            else if (safe.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentPaused;
-            else if (safe.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.AccentDanger;
+            else if (safe.StartsWith("Paused", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.TextAccentWarn;
+            else if (safe.StartsWith("Error", StringComparison.OrdinalIgnoreCase)) state = DarkTheme.TextAccentDanger;
 
             Rectangle textRect = new Rectangle(cell.X + 10, cell.Y, Math.Max(0, cell.Width - 14), cell.Height);
             TextRenderer.DrawText(g, display, DarkTheme.PaintFontRow, textRect, state,
@@ -2576,7 +2570,7 @@ namespace HyperFetch
 
                 Color ghostText = !this.Enabled
                     ? DarkTheme.TextMuted
-                    : (Variant == ButtonVariant.Danger ? DarkTheme.AccentDanger
+                    : (Variant == ButtonVariant.Danger ? DarkTheme.TextAccentDanger
                         : (_hovered ? DarkTheme.TextPrimary : this.ForeColor));
 
                 DrawButtonContent(g, ghostText);
@@ -2595,17 +2589,33 @@ namespace HyperFetch
                         g.DrawPath(disP, path);
                     }
                 }
+                else if (DarkTheme.IsLightMode)
+                {
+                    Color cLeft = _pressed
+                        ? DarkTheme.Darken(DarkTheme.AccentCyan, 0.22f)
+                        : (_hovered ? DarkTheme.Darken(DarkTheme.AccentCyan, 0.04f) : DarkTheme.Darken(DarkTheme.AccentCyan, 0.10f));
+                    Color cRight = _pressed
+                        ? DarkTheme.Darken(DarkTheme.AccentPurple, 0.22f)
+                        : (_hovered ? DarkTheme.Darken(DarkTheme.AccentPurple, 0.03f) : DarkTheme.Darken(DarkTheme.AccentPurple, 0.08f));
+
+                    using (LinearGradientBrush fillGrad = new LinearGradientBrush(
+                        new PointF(rect.Left, rect.Top),
+                        new PointF(rect.Right, rect.Top),
+                        cLeft,
+                        cRight))
+                    using (Pen rimPen = new Pen(DarkTheme.Darken(cRight, 0.12f), 1.2f))
+                    {
+                        g.FillPath(fillGrad, path);
+                        g.DrawPath(rimPen, path);
+                    }
+                }
                 else
                 {
                     Color cLeft = _pressed ? DarkTheme.Darken(DarkTheme.AccentCyan, 0.16f) : (_hovered ? DarkTheme.Brighten(DarkTheme.AccentCyan, 0.10f) : DarkTheme.AccentCyan);
                     Color cRight = _pressed ? DarkTheme.Darken(DarkTheme.AccentPurple, 0.16f) : (_hovered ? DarkTheme.Brighten(DarkTheme.AccentPurple, 0.10f) : DarkTheme.AccentPurple);
 
-                    Color fillLeft = DarkTheme.IsLightMode
-                        ? Color.FromArgb(215, cLeft)
-                        : Color.FromArgb(88, cLeft);
-                    Color fillRight = DarkTheme.IsLightMode
-                        ? Color.FromArgb(215, cRight)
-                        : Color.FromArgb(88, cRight);
+                    Color fillLeft = Color.FromArgb(88, cLeft);
+                    Color fillRight = Color.FromArgb(88, cRight);
 
                     using (SolidBrush baseBg = new SolidBrush(DarkTheme.BgHeader))
                     {
@@ -2629,7 +2639,7 @@ namespace HyperFetch
                 }
             }
 
-            Color textCol = !this.Enabled ? DarkTheme.TextMuted : DarkTheme.TextPrimary;
+            Color textCol = !this.Enabled ? DarkTheme.TextMuted : DarkTheme.AccentInk;
             DrawButtonContent(g, textCol);
         }
 
@@ -2721,7 +2731,7 @@ namespace HyperFetch
                 g.FillRectangle(clear, this.ClientRectangle);
             }
 
-            Color stroke = HasFocusHighlight ? DarkTheme.AccentPrimary : DarkTheme.BorderSubtle;
+            Color stroke = HasFocusHighlight ? DarkTheme.AccentPrimary : DarkTheme.MapBorderToken(this.StrokeColor);
             RectangleF rect = new RectangleF(0.5f, 0.5f, Math.Max(4f, this.Width - 1.5f), Math.Max(4f, this.Height - 1.5f));
             using (GraphicsPath path = DarkTheme.CreateRoundRect(rect, CornerRadius))
             using (SolidBrush fill = new SolidBrush(actualFill))
@@ -2732,6 +2742,210 @@ namespace HyperFetch
             }
 
             base.OnPaint(e);
+        }
+    }
+
+    /// <summary>
+    /// Custom double-buffered dark/light dropdown selector that eliminates Win32 ComboBox white borders and popup chrome.
+    /// </summary>
+    public class ThemedComboBox : Control
+    {
+        private readonly List<object> _items = new List<object>();
+        private int _selectedIndex = -1;
+        private bool _hovered;
+        private ContextMenuStrip _dropMenu;
+
+        public event EventHandler SelectedIndexChanged;
+
+        public List<object> Items
+        {
+            get { return _items; }
+        }
+
+        public int SelectedIndex
+        {
+            get { return _selectedIndex; }
+            set
+            {
+                int clamped = (_items.Count == 0 || value < 0) ? -1 : Math.Min(value, _items.Count - 1);
+                if (_selectedIndex == clamped) return;
+                _selectedIndex = clamped;
+                this.Invalidate();
+                EventHandler handler = SelectedIndexChanged;
+                if (handler != null) handler(this, EventArgs.Empty);
+            }
+        }
+
+        public object SelectedItem
+        {
+            get { return (_selectedIndex >= 0 && _selectedIndex < _items.Count) ? _items[_selectedIndex] : null; }
+        }
+
+        public ThemedComboBox()
+        {
+            this.SetStyle(
+                ControlStyles.UserPaint |
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw |
+                ControlStyles.Selectable,
+                true);
+            this.DoubleBuffered = true;
+            this.TabStop = true;
+            this.Cursor = Cursors.Hand;
+            this.Size = new Size(180, 30);
+            this.BackColor = DarkTheme.BgCanvas;
+            this.ForeColor = DarkTheme.TextPrimary;
+            this.Font = DarkTheme.Ui(9F, FontStyle.Regular);
+        }
+
+        public int FindStringExact(string s)
+        {
+            if (s == null) return -1;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                string itemText = Convert.ToString(_items[i]) ?? "";
+                if (string.Equals(itemText, s, StringComparison.OrdinalIgnoreCase))
+                    return i;
+            }
+            return -1;
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hovered = true;
+            this.Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            _hovered = false;
+            this.Invalidate();
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            this.Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs e)
+        {
+            base.OnLostFocus(e);
+            this.Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (!this.Enabled || e.Button != MouseButtons.Left) return;
+            this.Focus();
+            ShowDropDownMenu();
+        }
+
+        protected override bool IsInputKey(Keys keyData)
+        {
+            if (keyData == Keys.Up || keyData == Keys.Down)
+                return true;
+            return base.IsInputKey(keyData);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (!this.Enabled || _items.Count == 0) return;
+            if (e.KeyCode == Keys.Down)
+            {
+                if (e.Alt) ShowDropDownMenu();
+                else if (_selectedIndex + 1 < _items.Count) SelectedIndex = _selectedIndex + 1;
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Up)
+            {
+                if (_selectedIndex > 0) SelectedIndex = _selectedIndex - 1;
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Space || e.KeyCode == Keys.F4)
+            {
+                ShowDropDownMenu();
+                e.Handled = true;
+            }
+        }
+
+        private void ShowDropDownMenu()
+        {
+            if (_items.Count == 0 || this.IsDisposed) return;
+            if (_dropMenu != null)
+            {
+                _dropMenu.Dispose();
+                _dropMenu = null;
+            }
+            _dropMenu = new ContextMenuStrip();
+            _dropMenu.MinimumSize = new Size(this.Width, 0);
+            for (int i = 0; i < _items.Count; i++)
+            {
+                int idx = i;
+                string label = Convert.ToString(_items[i]) ?? "";
+                ToolStripMenuItem mi = new ToolStripMenuItem(label, null, (s, e) => { SelectedIndex = idx; });
+                mi.Checked = (i == _selectedIndex);
+                _dropMenu.Items.Add(mi);
+            }
+            DarkTheme.ApplyContextMenuTheme(_dropMenu);
+            _dropMenu.Show(this, new Point(0, this.Height + 2));
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs pevent)
+        {
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            g.PixelOffsetMode = SmoothingMode.HighQuality == g.SmoothingMode ? PixelOffsetMode.HighQuality : PixelOffsetMode.Default;
+
+            Color parentBg = this.Parent != null ? this.Parent.BackColor : DarkTheme.BgSurface;
+            using (SolidBrush clear = new SolidBrush(parentBg))
+            {
+                g.FillRectangle(clear, this.ClientRectangle);
+            }
+
+            Color bg = DarkTheme.BgCanvas;
+            Color border = this.Focused
+                ? DarkTheme.AccentPrimary
+                : (_hovered ? DarkTheme.BorderStrong : DarkTheme.BorderSubtle);
+
+            RectangleF outer = new RectangleF(0.5f, 0.5f, Math.Max(4f, this.Width - 1.5f), Math.Max(4f, this.Height - 1.5f));
+            using (GraphicsPath gp = DarkTheme.CreateRoundRect(outer, 8f))
+            using (SolidBrush fill = new SolidBrush(bg))
+            using (Pen bp = new Pen(border, this.Focused ? 1.4f : 1f))
+            {
+                g.FillPath(fill, gp);
+                g.DrawPath(bp, gp);
+            }
+
+            string text = (_selectedIndex >= 0 && _selectedIndex < _items.Count)
+                ? (Convert.ToString(_items[_selectedIndex]) ?? "")
+                : "";
+            Rectangle textRect = new Rectangle(10, 0, Math.Max(12, this.Width - 34), this.Height);
+            TextRenderer.DrawText(g, text, this.Font, textRect,
+                this.Enabled ? DarkTheme.TextPrimary : DarkTheme.TextMuted,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+
+            RectangleF chev = new RectangleF(this.Width - 22f, (this.Height - 11f) * 0.5f, 11f, 11f);
+            IconFactory.DrawVectorIcon(g, "chevron-down", chev, this.Enabled ? DarkTheme.TextSecondary : DarkTheme.TextMuted);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _dropMenu != null)
+            {
+                _dropMenu.Dispose();
+                _dropMenu = null;
+            }
+            base.Dispose(disposing);
         }
     }
 }

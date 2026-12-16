@@ -70,8 +70,18 @@ namespace HyperFetch
                 return;
             }
 
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, MutexName, out createdNew))
+            bool createdNew = false;
+            Mutex mutex = null;
+            try
+            {
+                mutex = new Mutex(true, MutexName, out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                createdNew = false;
+            }
+
+            using (mutex)
             {
                 if (!createdNew)
                 {
@@ -121,25 +131,16 @@ namespace HyperFetch
 
             if (!signaled)
             {
-                try
-                {
-                    AppConfig cfg = StorageManager.LoadConfig();
-                    JavaScriptSerializer ser = new JavaScriptSerializer();
-                    byte[] body = Encoding.UTF8.GetBytes(ser.Serialize(new { id = "global", action = "show" }));
-
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + cfg.ServerPort + "/api/action");
-                    req.Method = "POST";
-                    req.ContentType = "application/json";
-                    req.ContentLength = body.Length;
-                    req.Timeout = 2000;
-                    using (Stream s = req.GetRequestStream())
-                    {
-                        s.Write(body, 0, body.Length);
-                    }
-                    using (WebResponse resp = req.GetResponse()) { }
-                }
-                catch { }
+                SendLoopbackPost("/api/action", new { id = "global", action = "show" }, 2000);
             }
+        }
+
+        private static bool IsHttpOrHttpsUrl(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            string s = value.Trim();
+            return s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                   s.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string ExtractLaunchUrl(string[] args)
@@ -147,30 +148,52 @@ namespace HyperFetch
             if (args == null || args.Length == 0) return null;
             for (int i = 0; i < args.Length; i++)
             {
-                if ((args[i] == "/d" || args[i] == "--url") && i + 1 < args.Length)
-                    return args[i + 1];
-                if (args[i].StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                    args[i].StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                    return args[i];
+                string a = args[i];
+                if (string.IsNullOrWhiteSpace(a)) continue;
+                string trimmed = a.Trim();
+                if ((string.Equals(trimmed, "/d", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(trimmed, "-d", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(trimmed, "--url", StringComparison.OrdinalIgnoreCase)) &&
+                    i + 1 < args.Length)
+                {
+                    string candidate = (args[i + 1] ?? "").Trim();
+                    if (IsHttpOrHttpsUrl(candidate))
+                        return candidate;
+                }
+                if (IsHttpOrHttpsUrl(trimmed))
+                    return trimmed;
             }
             return null;
         }
 
         private static void ForwardUrlToRunningInstance(string url)
         {
-            if (string.IsNullOrEmpty(url)) return;
+            if (!IsHttpOrHttpsUrl(url)) return;
+            SendLoopbackPost("/api/downloads", new { url = url.Trim() }, 3000);
+        }
 
+        private static void SendLoopbackPost(string endpointPath, object payloadObj, int timeoutMs)
+        {
             try
             {
                 AppConfig cfg = StorageManager.LoadConfig();
+                int port = (cfg != null && cfg.ServerPort > 0 && cfg.ServerPort <= 65535)
+                    ? cfg.ServerPort
+                    : AppConstants.DefaultPort;
                 JavaScriptSerializer ser = new JavaScriptSerializer();
-                byte[] body = Encoding.UTF8.GetBytes(ser.Serialize(new { url = url }));
+                byte[] body = Encoding.UTF8.GetBytes(ser.Serialize(payloadObj));
 
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + cfg.ServerPort + "/api/downloads");
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + endpointPath);
                 req.Method = "POST";
+                req.Proxy = null;
                 req.ContentType = "application/json";
                 req.ContentLength = body.Length;
-                req.Timeout = 3000;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                if (cfg != null && !string.IsNullOrWhiteSpace(cfg.BridgeAuthToken))
+                {
+                    req.Headers["X-Hyperfetch-Token"] = cfg.BridgeAuthToken.Trim();
+                }
                 using (Stream s = req.GetRequestStream())
                 {
                     s.Write(body, 0, body.Length);

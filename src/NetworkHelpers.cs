@@ -57,20 +57,24 @@ namespace HyperFetch
                     double elapsed = Math.Max(0.0, now - _lastTickSeconds);
                     _lastTickSeconds = now;
 
-                    double maxBurst = Math.Max(16384.0, (double)rate * 0.25);
+                    double maxBurst = Math.Max(1024.0, (double)rate * 0.25);
                     _availableTokens = Math.Min(maxBurst, _availableTokens + elapsed * rate);
 
-                    int chunk = Math.Min(remaining, 16384);
-                    if (_availableTokens >= chunk)
+                    int want = Math.Min(remaining, 16384);
+                    if (_availableTokens >= 1.0)
                     {
-                        _availableTokens -= chunk;
-                        remaining -= chunk;
+                        int grant = (int)Math.Min((double)want, Math.Floor(_availableTokens));
+                        if (grant > 0)
+                        {
+                            _availableTokens -= grant;
+                            remaining -= grant;
+                        }
                     }
-                    else
+
+                    if (remaining > 0)
                     {
-                        double deficit = chunk - _availableTokens;
-                        _availableTokens = 0;
-                        remaining -= chunk;
+                        int nextChunk = Math.Min(remaining, 16384);
+                        double deficit = Math.Max(1.0, nextChunk - _availableTokens);
                         sleepMs = (int)Math.Ceiling((deficit / (double)rate) * 1000.0);
                         if (sleepMs < 5) sleepMs = 5;
                         if (sleepMs > 250) sleepMs = 250;
@@ -79,8 +83,15 @@ namespace HyperFetch
 
                 if (sleepMs > 0)
                 {
-                    if (token.WaitHandle.WaitOne(sleepMs))
+                    try
+                    {
+                        if (token.WaitHandle.WaitOne(sleepMs))
+                            break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
                         break;
+                    }
                 }
             }
         }
@@ -92,7 +103,7 @@ namespace HyperFetch
     /// </summary>
     public sealed class Socks5LocalBridge : IDisposable
     {
-        private const int MaxActiveSockets = 64;
+        private const int MaxActiveSockets = 256;
         private readonly string _socksHost;
         private readonly int _socksPort;
         private readonly string _username;
@@ -143,17 +154,18 @@ namespace HyperFetch
             Task.Run(() => AcceptLoop());
         }
 
-        private void TrackClient(TcpClient client)
+        private bool TrackClient(TcpClient client)
         {
-            if (client == null) return;
+            if (client == null) return false;
             lock (_sync)
             {
                 if (_disposed || _activeClients.Count >= MaxActiveSockets)
                 {
                     try { client.Close(); } catch { }
-                    return;
+                    return false;
                 }
                 _activeClients.Add(client);
+                return true;
             }
         }
 
@@ -176,7 +188,11 @@ namespace HyperFetch
                     TcpListener l = _listener;
                     if (l == null) break;
                     TcpClient client = await l.AcceptTcpClientAsync().ConfigureAwait(false);
-                    TrackClient(client);
+                    if (!TrackClient(client))
+                    {
+                        if (_disposed) break;
+                        continue;
+                    }
                     if (_disposed)
                     {
                         UntrackClient(client);
@@ -245,11 +261,12 @@ namespace HyperFetch
                     rewritten.Append(method).Append(' ').Append(targetUri.PathAndQuery).Append(' ').Append(version).Append("\r\n");
                     for (int i = 1; i < lines.Length; i++)
                     {
-                        if (lines[i].StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase))
+                        if (lines[i].StartsWith("Proxy-Connection:", StringComparison.OrdinalIgnoreCase) ||
+                            lines[i].StartsWith("Connection:", StringComparison.OrdinalIgnoreCase))
                             continue;
                         rewritten.Append(lines[i]).Append("\r\n");
                     }
-                    rewritten.Append("\r\n");
+                    rewritten.Append("Connection: close\r\n\r\n");
                     byte[] hdrBytes = Encoding.ASCII.GetBytes(rewritten.ToString());
                     int bodyStart = headerEnd + 4;
                     int extraLen = totalRead - bodyStart;
@@ -266,7 +283,11 @@ namespace HyperFetch
                 }
 
                 remoteClient = ConnectViaSocks5(targetHost, targetPort);
-                TrackClient(remoteClient);
+                if (!TrackClient(remoteClient))
+                {
+                    remoteClient = null;
+                    return;
+                }
                 NetworkStream remoteStream = remoteClient.GetStream();
                 remoteStream.ReadTimeout = 30000;
                 remoteStream.WriteTimeout = 30000;
@@ -291,7 +312,11 @@ namespace HyperFetch
 
                 Task up = Task.Run(() => Relay(localStream, remoteStream));
                 Relay(remoteStream, localStream);
-                try { up.Wait(1000); } catch { }
+                try { localClient.Client.Shutdown(SocketShutdown.Both); } catch { }
+                try { remoteClient.Client.Shutdown(SocketShutdown.Both); } catch { }
+                try { localStream.Close(); } catch { }
+                try { remoteStream.Close(); } catch { }
+                try { up.Wait(150); } catch { }
             }
             catch { }
             finally
@@ -304,84 +329,110 @@ namespace HyperFetch
         private TcpClient ConnectViaSocks5(string destHost, int destPort)
         {
             TcpClient client = new TcpClient();
-            client.NoDelay = true;
-            client.Connect(_socksHost, _socksPort);
-            NetworkStream s = client.GetStream();
-            s.ReadTimeout = 15000;
-            s.WriteTimeout = 15000;
-
-            bool hasAuth = !string.IsNullOrEmpty(_username);
-            byte[] greeting = hasAuth
-                ? new byte[] { 0x05, 0x02, 0x00, 0x02 }
-                : new byte[] { 0x05, 0x01, 0x00 };
-            s.Write(greeting, 0, greeting.Length);
-            s.Flush();
-
-            byte[] gReply = new byte[2];
-            ReadExact(s, gReply, 0, 2);
-            if (gReply[0] != 0x05 || gReply[1] == 0xFF)
-                throw new IOException("SOCKS5 handshake rejected");
-
-            if (gReply[1] == 0x02)
+            try
             {
-                byte[] uBytes = Encoding.UTF8.GetBytes(_username ?? "");
-                byte[] pBytes = Encoding.UTF8.GetBytes(_password ?? "");
-                if (uBytes.Length > 255 || pBytes.Length > 255)
-                    throw new IOException("SOCKS5 credentials too long");
-                byte[] authPkt = new byte[3 + uBytes.Length + pBytes.Length];
-                authPkt[0] = 0x01;
-                authPkt[1] = (byte)uBytes.Length;
-                Buffer.BlockCopy(uBytes, 0, authPkt, 2, uBytes.Length);
-                authPkt[2 + uBytes.Length] = (byte)pBytes.Length;
-                Buffer.BlockCopy(pBytes, 0, authPkt, 3 + uBytes.Length, pBytes.Length);
-                s.Write(authPkt, 0, authPkt.Length);
+                client.NoDelay = true;
+                client.Connect(_socksHost, _socksPort);
+                NetworkStream s = client.GetStream();
+                s.ReadTimeout = 15000;
+                s.WriteTimeout = 15000;
+
+                bool hasAuth = !string.IsNullOrEmpty(_username) || !string.IsNullOrEmpty(_password);
+                byte[] greeting = hasAuth
+                    ? new byte[] { 0x05, 0x02, 0x00, 0x02 }
+                    : new byte[] { 0x05, 0x01, 0x00 };
+                s.Write(greeting, 0, greeting.Length);
                 s.Flush();
 
-                byte[] aReply = new byte[2];
-                ReadExact(s, aReply, 0, 2);
-                if (aReply[1] != 0x00)
-                    throw new IOException("SOCKS5 authentication failed");
+                byte[] gReply = new byte[2];
+                ReadExact(s, gReply, 0, 2);
+                if (gReply[0] != 0x05 || gReply[1] == 0xFF)
+                    throw new IOException("SOCKS5 handshake rejected");
+
+                if (gReply[1] == 0x02)
+                {
+                    byte[] uBytes = Encoding.UTF8.GetBytes(_username ?? "");
+                    byte[] pBytes = Encoding.UTF8.GetBytes(_password ?? "");
+                    if (uBytes.Length > 255 || pBytes.Length > 255)
+                        throw new IOException("SOCKS5 credentials too long");
+                    byte[] authPkt = new byte[3 + uBytes.Length + pBytes.Length];
+                    authPkt[0] = 0x01;
+                    authPkt[1] = (byte)uBytes.Length;
+                    Buffer.BlockCopy(uBytes, 0, authPkt, 2, uBytes.Length);
+                    authPkt[2 + uBytes.Length] = (byte)pBytes.Length;
+                    Buffer.BlockCopy(pBytes, 0, authPkt, 3 + uBytes.Length, pBytes.Length);
+                    s.Write(authPkt, 0, authPkt.Length);
+                    s.Flush();
+
+                    byte[] aReply = new byte[2];
+                    ReadExact(s, aReply, 0, 2);
+                    if (aReply[1] != 0x00)
+                        throw new IOException("SOCKS5 authentication failed");
+                }
+                else if (gReply[1] != 0x00)
+                {
+                    throw new IOException("Unsupported SOCKS5 auth method");
+                }
+
+                IPAddress ipAddr;
+                byte[] req;
+                if (IPAddress.TryParse(destHost, out ipAddr) &&
+                    (ipAddr.AddressFamily == AddressFamily.InterNetwork || ipAddr.AddressFamily == AddressFamily.InterNetworkV6))
+                {
+                    byte[] addrBytes = ipAddr.GetAddressBytes();
+                    req = new byte[6 + addrBytes.Length];
+                    req[0] = 0x05;
+                    req[1] = 0x01; // CONNECT
+                    req[2] = 0x00;
+                    req[3] = (byte)(ipAddr.AddressFamily == AddressFamily.InterNetwork ? 0x01 : 0x04);
+                    Buffer.BlockCopy(addrBytes, 0, req, 4, addrBytes.Length);
+                    req[4 + addrBytes.Length] = (byte)((destPort >> 8) & 0xFF);
+                    req[5 + addrBytes.Length] = (byte)(destPort & 0xFF);
+                }
+                else
+                {
+                    byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
+                    if (hostBytes.Length > 255) throw new IOException("Host too long for SOCKS5");
+
+                    req = new byte[7 + hostBytes.Length];
+                    req[0] = 0x05;
+                    req[1] = 0x01; // CONNECT
+                    req[2] = 0x00;
+                    req[3] = 0x03; // DOMAINNAME
+                    req[4] = (byte)hostBytes.Length;
+                    Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
+                    req[5 + hostBytes.Length] = (byte)((destPort >> 8) & 0xFF);
+                    req[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
+                }
+                s.Write(req, 0, req.Length);
+                s.Flush();
+
+                byte[] respHead = new byte[4];
+                ReadExact(s, respHead, 0, 4);
+                if (respHead[0] != 0x05 || respHead[1] != 0x00)
+                    throw new IOException("SOCKS5 connect failed with code " + respHead[1]);
+
+                int skipLen = 0;
+                if (respHead[3] == 0x01) skipLen = 4 + 2;
+                else if (respHead[3] == 0x04) skipLen = 16 + 2;
+                else if (respHead[3] == 0x03)
+                {
+                    byte[] lenBuf = new byte[1];
+                    ReadExact(s, lenBuf, 0, 1);
+                    skipLen = lenBuf[0] + 2;
+                }
+                if (skipLen > 0)
+                {
+                    byte[] discard = new byte[skipLen];
+                    ReadExact(s, discard, 0, skipLen);
+                }
+                return client;
             }
-            else if (gReply[1] != 0x00)
+            catch
             {
-                throw new IOException("Unsupported SOCKS5 auth method");
+                try { client.Close(); } catch { }
+                throw;
             }
-
-            byte[] hostBytes = Encoding.ASCII.GetBytes(destHost);
-            if (hostBytes.Length > 255) throw new IOException("Host too long for SOCKS5");
-
-            byte[] req = new byte[7 + hostBytes.Length];
-            req[0] = 0x05;
-            req[1] = 0x01; // CONNECT
-            req[2] = 0x00;
-            req[3] = 0x03; // DOMAINNAME
-            req[4] = (byte)hostBytes.Length;
-            Buffer.BlockCopy(hostBytes, 0, req, 5, hostBytes.Length);
-            req[5 + hostBytes.Length] = (byte)((destPort >> 8) & 0xFF);
-            req[6 + hostBytes.Length] = (byte)(destPort & 0xFF);
-            s.Write(req, 0, req.Length);
-            s.Flush();
-
-            byte[] respHead = new byte[4];
-            ReadExact(s, respHead, 0, 4);
-            if (respHead[0] != 0x05 || respHead[1] != 0x00)
-                throw new IOException("SOCKS5 connect failed with code " + respHead[1]);
-
-            int skipLen = 0;
-            if (respHead[3] == 0x01) skipLen = 4 + 2;
-            else if (respHead[3] == 0x04) skipLen = 16 + 2;
-            else if (respHead[3] == 0x03)
-            {
-                byte[] lenBuf = new byte[1];
-                ReadExact(s, lenBuf, 0, 1);
-                skipLen = lenBuf[0] + 2;
-            }
-            if (skipLen > 0)
-            {
-                byte[] discard = new byte[skipLen];
-                ReadExact(s, discard, 0, skipLen);
-            }
-            return client;
         }
 
         private static void ReadExact(Stream s, byte[] buf, int offset, int count)
@@ -470,10 +521,26 @@ namespace HyperFetch
         private static readonly Dictionary<string, Socks5LocalBridge> SocksBridges =
             new Dictionary<string, Socks5LocalBridge>(StringComparer.OrdinalIgnoreCase);
 
+        static NetworkProxyHelper()
+        {
+            Gofile.CustomProxyBuilder = BuildAnyProxy;
+        }
+
         public static HostRule MatchHostRule(string url, AppConfig config)
         {
-            if (string.IsNullOrWhiteSpace(url) || config == null || config.HostRules == null || config.HostRules.Count == 0)
+            if (string.IsNullOrWhiteSpace(url) || config == null || config.HostRules == null)
                 return null;
+
+            HostRule[] rules;
+            try
+            {
+                rules = config.HostRules.ToArray();
+            }
+            catch
+            {
+                return null;
+            }
+            if (rules.Length == 0) return null;
 
             Uri uri;
             if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri))
@@ -483,9 +550,9 @@ namespace HyperFetch
 
             HostRule best = null;
             int bestScore = -1;
-            for (int i = 0; i < config.HostRules.Count; i++)
+            for (int i = 0; i < rules.Length; i++)
             {
-                HostRule rule = config.HostRules[i];
+                HostRule rule = rules[i];
                 if (rule == null || string.IsNullOrWhiteSpace(rule.HostPattern)) continue;
                 string pat = rule.HostPattern.Trim().ToLowerInvariant();
                 bool matched = false;
@@ -537,13 +604,20 @@ namespace HyperFetch
                 if (SocksBridges.TryGetValue(socksUrl, out existing))
                     return existing;
 
-                if (SocksBridges.Count >= 4)
+                if (SocksBridges.Count >= 16)
                 {
-                    foreach (Socks5LocalBridge b in SocksBridges.Values)
+                    string firstKey = null;
+                    foreach (string k in SocksBridges.Keys)
                     {
-                        try { b.Dispose(); } catch { }
+                        firstKey = k;
+                        break;
                     }
-                    SocksBridges.Clear();
+                    if (firstKey != null)
+                    {
+                        Socks5LocalBridge evicted = SocksBridges[firstKey];
+                        SocksBridges.Remove(firstKey);
+                        try { evicted.Dispose(); } catch { }
+                    }
                 }
 
                 Socks5LocalBridge created = new Socks5LocalBridge(socksUrl);
