@@ -609,18 +609,11 @@ namespace HyperFetch
             Label lPath = DarkTheme.CreateKeyLabel("Save path", 18, 82, 112);
             Label vPath = DarkTheme.CreateValueLabel(item.SavePath ?? "-", 136, 82, 406);
 
-            Label lLimit = DarkTheme.CreateKeyLabel("Item limit (KB/s)", 18, 118, 112);
-            NumericUpDown numLimit = new NumericUpDown
-            {
-                Minimum = 0,
-                Maximum = 1000000,
-                Increment = 128,
-                Value = Math.Max(0, Math.Min(1000000, item.SpeedLimitKbps)),
-                BackColor = DarkTheme.BgCanvas,
-                ForeColor = DarkTheme.TextPrimary,
-                BorderStyle = BorderStyle.None
-            };
-            RoundedCardPanel boxLimit = DarkTheme.CreateRoundedInputContainer(numLimit, 136, 112, 118, 32, 8);
+            Label lLimit = DarkTheme.CreateKeyLabel("Item limit (Mbps)", 18, 118, 112);
+            TextBox txtLimit;
+            RoundedCardPanel boxLimit = DarkTheme.CreateRoundedTextBox(136, 112, 118, 32, false, out txtLimit);
+            DarkTheme.SetCueBanner(txtLimit, "0 = Unlimited");
+            txtLimit.Text = FormatUtils.FormatSpeedLimitMbpsValue(item.SpeedLimitKbps);
 
             Label lPrio = DarkTheme.CreateKeyLabel("Priority", 274, 118, 64);
             NumericUpDown numPrio = new NumericUpDown
@@ -714,7 +707,13 @@ namespace HyperFetch
 
             btnSave.Click += (s, e) =>
             {
-                UpdatedSpeedLimitKbps = (int)numLimit.Value;
+                int parsedKbps = ProbeDisplay.ParseSpeedLimitKbps(txtLimit.Text, 2);
+                if (parsedKbps < 0)
+                {
+                    MessageBox.Show(this, "Enter a valid non-negative speed limit in Mbps (0 = Unlimited).", "Invalid Speed Limit - Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                UpdatedSpeedLimitKbps = parsedKbps;
                 UpdatedPriority = (int)numPrio.Value;
                 UpdatedExpectedHash = txtExp.Text.Trim();
                 this.DialogResult = DialogResult.OK;
@@ -792,8 +791,8 @@ namespace HyperFetch
                 lb.Items.Clear();
                 foreach (HostRule r in Rules)
                 {
-                    lb.Items.Add(string.Format("{0}  |  conn={1}  |  limit={2}KB/s  |  proxy={3}",
-                        r.HostPattern, r.MaxConnections, r.SpeedLimitKbps, string.IsNullOrEmpty(r.ProxyUrl) ? "-" : r.ProxyUrl));
+                    lb.Items.Add(string.Format("{0}  |  conn={1}  |  limit={2}  |  proxy={3}",
+                        r.HostPattern, r.MaxConnections, FormatUtils.FormatSpeedLimitMbps(r.SpeedLimitKbps), string.IsNullOrEmpty(r.ProxyUrl) ? "-" : r.ProxyUrl));
                 }
             };
             refreshList();
@@ -806,9 +805,11 @@ namespace HyperFetch
             NumericUpDown numConn = new NumericUpDown { Minimum = 0, Maximum = 32, Value = 0, BackColor = DarkTheme.BgCanvas, ForeColor = DarkTheme.TextPrimary, BorderStyle = BorderStyle.None };
             RoundedCardPanel boxConn = DarkTheme.CreateRoundedInputContainer(numConn, 414, 164, 148, 32, 8);
 
-            Label lSpeed = DarkTheme.CreateKeyLabel("Limit KB/s", 18, 210, 96);
-            NumericUpDown numSpeed = new NumericUpDown { Minimum = 0, Maximum = 1000000, Value = 0, BackColor = DarkTheme.BgCanvas, ForeColor = DarkTheme.TextPrimary, BorderStyle = BorderStyle.None };
-            RoundedCardPanel boxSpeed = DarkTheme.CreateRoundedInputContainer(numSpeed, 118, 204, 128, 32, 8);
+            Label lSpeed = DarkTheme.CreateKeyLabel("Limit (Mbps)", 18, 210, 96);
+            TextBox txtSpeed;
+            RoundedCardPanel boxSpeed = DarkTheme.CreateRoundedTextBox(118, 204, 128, 32, false, out txtSpeed);
+            DarkTheme.SetCueBanner(txtSpeed, "0 = Unlimited");
+            txtSpeed.Text = "0";
 
             Label lProxy = DarkTheme.CreateKeyLabel("Proxy URL", 258, 210, 74);
             TextBox txtProxy;
@@ -825,15 +826,22 @@ namespace HyperFetch
             {
                 string pat = txtHost.Text.Trim();
                 if (string.IsNullOrEmpty(pat)) return;
+                int parsedKbps = ProbeDisplay.ParseSpeedLimitKbps(txtSpeed.Text, 2);
+                if (parsedKbps < 0)
+                {
+                    MessageBox.Show(this, "Enter a valid non-negative speed limit in Mbps (0 = Unlimited).", "Invalid Speed Limit - Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
                 Rules.Add(new HostRule
                 {
                     HostPattern = pat,
                     MaxConnections = (int)numConn.Value,
-                    SpeedLimitKbps = (int)numSpeed.Value,
+                    SpeedLimitKbps = parsedKbps,
                     ProxyUrl = txtProxy.Text.Trim(),
                     AuthHeader = txtAuth.Text.Trim()
                 });
                 txtHost.Text = "";
+                txtSpeed.Text = "0";
                 refreshList();
             };
 

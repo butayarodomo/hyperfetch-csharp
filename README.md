@@ -1,6 +1,6 @@
 # Hyperfetch (C# / .NET Framework 4.x)
 
-Hyperfetch v1.3.1 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
+Hyperfetch v1.3.3 is a Windows multi-segment HTTP/HTTPS download accelerator and browser integration suite built in C# 5 for .NET Framework 4.x (`csc.exe`), with zero external NuGet dependencies.
 
 ## Features
 
@@ -10,7 +10,7 @@ Hyperfetch v1.3.1 is a Windows multi-segment HTTP/HTTPS download accelerator and
 - **SHA-256, PE Integrity & Post-Download Automation** (`src/Integrity.cs`, `src/Automation.cs`): Captures server `Digest` / `Content-MD5` headers or user-entered expected hashes, displays/copies SHA-256 checksums in the UI, validates PE executables (`FileIntegrity.ValidateCompletedBinary`), and optionally extracts archives (`.zip` with Zip-Slip path traversal blocking, `.7z`/`.rar` via external CLI), triggers Windows Defender CLI scans, or runs post-queue power actions (`ShutdownCountdownDialog`).
 - **High-DPI WinForms Desktop UI & Taskbar Progress** (`src/MainForm.cs`, `src/DownloadProgressForm.cs`, `src/Dialogs.cs`, `src/ExtraDialogs.cs`, `src/CustomControls.cs`, `src/Program.cs`): Per-Monitor V2 DPI awareness, 5-tab `OptionsDialog`, multi-select & column-sortable table (`Ctrl`/`Shift`/header checkbox/`Ctrl+A`), batch URL importer (`BatchAddDialog` supporting `[01-10]` / `[a-z]` patterns and `.ef2` lists), drag-and-drop & clipboard monitoring, Windows 7+ taskbar progress overlay (`TaskbarProgressHelper`), delete-with-files confirmation, dark/light themes, and GitHub release update checking (`AppUpdater`).
 - **Hardened Local HTTP API, SSE Events & Native Messaging Host** (`src/ExtensionBridge.cs`, `src_host/NativeHostProgram.cs`): Loopback HTTP server (`127.0.0.1:10014`) with Origin allowlist enforcement (`403` on disallowed origins), generated `X-Hyperfetch-Token` / query token authentication (`401` when unauthorized), live Server-Sent Events (`GET /api/events`), batch queueing (`POST /api/batch`), upgraded dark/light web dashboard, and `HyperFetchHost.exe` (`com.hyperfetch.host`) registration for Chromium browsers and Firefox (`HKCU\Software\Mozilla\NativeMessagingHosts\com.hyperfetch.host`).
-- **Browser Extension v1.3.1** (`extension/`): Manifest V3 extension (`manifest.json`, `background.js`, `bypass_content.js`, `gofile_content.js`, `popup.html`, `popup.js`) with `Alt+Click` temporary capture bypass, native host token synchronization, live queue mini-panel, media stream sniffer with tab badge counter, and page batch link grabber.
+- **Browser Extension v1.3.3** (`extension/`): Manifest V3 extension (`manifest.json`, `background.js`, `bypass_content.js`, `gofile_content.js`, `popup.html`, `popup.js`) with `Alt+Click` temporary capture bypass, native host token synchronization, live queue mini-panel, media stream sniffer with tab badge counter, and page batch link grabber.
 - **Single-File Installer & Extension Registrar** (`src_setup/SetupProgram.cs`, `src_installer/ExtensionInstallerProgram.cs`): Compiles into a self-contained `HyperFetch_Setup.exe` embedding `HyperFetchPayload.zip`, supporting per-user installation under `%LOCALAPPDATA%\Programs\HyperFetch`, shortcuts (`Hyperfetch.lnk`), Windows startup registration (`--tray`), uninstaller registration (including Chromium & Mozilla native host cleanup), and silent CLI flags.
 
 ## Project Structure
@@ -21,7 +21,7 @@ Hyperfetch v1.3.1 is a Windows multi-segment HTTP/HTTPS download accelerator and
 ├── src_host/                         # Native Messaging Host (HyperFetchHost.exe)
 ├── src_installer/                    # Browser integration & payload packer utility
 ├── src_setup/                        # Single-file GUI/silent installer & uninstaller
-├── extension/                        # Manifest V3 Chrome/Edge/Brave extension (v1.3.1)
+├── extension/                        # Manifest V3 Chrome/Edge/Brave extension (v1.3.3)
 └── tests/                            # Verification suite (43 tests), benchmarks, and layout checker
 ```
 

@@ -270,9 +270,17 @@ namespace HyperFetch
             }
             bool inWindow = IsWithinWindow(cfg.ScheduleStartHour, cfg.ScheduleEndHour, now.Hour);
             allowDownloads = inWindow;
-            effectiveSpeedLimitKbps = inWindow && cfg.ScheduleSpeedLimitKbps > 0
-                ? cfg.ScheduleSpeedLimitKbps
-                : Math.Max(0, cfg.SpeedLimitKbps);
+            int manualCap = Math.Max(0, cfg.SpeedLimitKbps);
+            if (inWindow && cfg.ScheduleSpeedLimitKbps > 0)
+            {
+                effectiveSpeedLimitKbps = manualCap > 0
+                    ? Math.Min(manualCap, cfg.ScheduleSpeedLimitKbps)
+                    : cfg.ScheduleSpeedLimitKbps;
+            }
+            else
+            {
+                effectiveSpeedLimitKbps = manualCap;
+            }
         }
     }
 

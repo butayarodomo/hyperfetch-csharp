@@ -396,20 +396,20 @@ namespace HyperFetch
             RoundedCardPanel boxConn = DarkTheme.CreateRoundedInputContainer(numConn, 140, 50, 96, 32, 8);
 
             Label lSpeed = DarkTheme.CreateKeyLabel("Speed limiter", 6, 100, 128);
-            NumericUpDown numSpeed = new NumericUpDown
+            TextBox txtSpeed;
+            RoundedCardPanel boxSpeed = DarkTheme.CreateRoundedTextBox(140, 94, 118, 32, false, out txtSpeed);
+            DarkTheme.SetCueBanner(txtSpeed, "0 = Unlimited");
+            if (config.SpeedLimitKbps <= 0)
             {
-                Minimum = 0,
-                Maximum = 1000000,
-                Increment = 256,
-                Value = Math.Max(0, Math.Min(1000000, config.SpeedLimitKbps)),
-                BackColor = DarkTheme.BgCanvas,
-                ForeColor = DarkTheme.TextPrimary,
-                BorderStyle = BorderStyle.None
-            };
-            RoundedCardPanel boxSpeed = DarkTheme.CreateRoundedInputContainer(numSpeed, 140, 94, 118, 32, 8);
+                txtSpeed.Text = "0";
+            }
+            else
+            {
+                txtSpeed.Text = FormatUtils.FormatSpeedLimitMbpsValue(config.SpeedLimitKbps);
+            }
             Label lSpeedHint = new BufferedLabel
             {
-                Text = "KB/s (0 = Unlimited)",
+                Text = "Mbps (0 = Unlimited)",
                 Location = new Point(268, 100),
                 Size = new Size(248, 20),
                 ForeColor = DarkTheme.TextMuted,
@@ -569,56 +569,26 @@ namespace HyperFetch
                 BackColor = DarkTheme.BgSurface
             };
 
-            Label lProxyScope = DarkTheme.CreateKeyLabel("Proxy scope", 6, 74, 128);
-            RadioButton rbProxyApi = new RadioButton
-            {
-                Text = "Gofile API only",
-                Checked = !config.ProxyForAllRequests,
-                Location = new Point(140, 72),
-                Size = new Size(140, 24),
-                ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgSurface
-            };
-            RadioButton rbProxyAll = new RadioButton
-            {
-                Text = "All HTTP requests",
-                Checked = config.ProxyForAllRequests,
-                Location = new Point(288, 72),
-                Size = new Size(172, 24),
-                ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgSurface
-            };
-
             CheckBox chkSysProxy = new CheckBox
             {
                 Text = "Use Windows system proxy when no custom proxy applies",
                 Checked = config.UseSystemProxy,
-                Location = new Point(140, 108),
+                Location = new Point(140, 72),
                 Size = new Size(380, 24),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
 
-            Label lGofileToken = DarkTheme.CreateKeyLabel("Gofile token", 6, 152, 128);
-            TextBox txtGofileToken;
-            RoundedCardPanel boxGofileToken = DarkTheme.CreateRoundedTextBox(140, 146, 380, 32, false, out txtGofileToken);
-            txtGofileToken.Text = config.GofileToken ?? "";
-
-            Label lGofileSalt = DarkTheme.CreateKeyLabel("Gofile wt salt", 6, 196, 128);
-            TextBox txtGofileSalt;
-            RoundedCardPanel boxGofileSalt = DarkTheme.CreateRoundedTextBox(140, 190, 380, 32, false, out txtGofileSalt);
-            txtGofileSalt.Text = string.IsNullOrWhiteSpace(config.GofileWtSalt) ? Gofile.DefaultWtSalt : config.GofileWtSalt;
-
-            Label lRules = DarkTheme.CreateKeyLabel("Per-host rules", 6, 244, 128);
+            Label lRules = DarkTheme.CreateKeyLabel("Per-host rules", 6, 118, 128);
             BufferedLabel lblRuleCount = new BufferedLabel
             {
                 Text = config.HostRules.Count + " rule(s) configured",
-                Location = new Point(140, 244),
+                Location = new Point(140, 118),
                 Size = new Size(228, 20),
                 ForeColor = DarkTheme.TextSecondary,
                 BackColor = DarkTheme.BgSurface
             };
-            RoundedButton btnHostRules = DarkTheme.CreateRoundedActionButton("Manage Rules...", 378, 238, 142, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
+            RoundedButton btnHostRules = DarkTheme.CreateRoundedActionButton("Manage Rules...", 378, 112, 142, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.5F, FontStyle.Bold));
             btnHostRules.CornerRadius = 8;
             btnHostRules.ShowBorder = true;
             System.Collections.Generic.List<HostRule> editedRules = new System.Collections.Generic.List<HostRule>(config.HostRules);
@@ -637,10 +607,7 @@ namespace HyperFetch
             pNet.Controls.AddRange(new Control[]
             {
                 lProxy, boxProxy, lProxyHint,
-                lProxyScope, rbProxyApi, rbProxyAll,
                 chkSysProxy,
-                lGofileToken, boxGofileToken,
-                lGofileSalt, boxGofileSalt,
                 lRules, lblRuleCount, btnHostRules
             });
 
@@ -711,20 +678,13 @@ namespace HyperFetch
             RoundedCardPanel boxEndH = DarkTheme.CreateRoundedInputContainer(numEndH, 140, 172, 96, 32, 8);
 
             Label lSchedCap = DarkTheme.CreateKeyLabel("Window limit", 6, 222, 128);
-            NumericUpDown numSchedCap = new NumericUpDown
-            {
-                Minimum = 0,
-                Maximum = 1000000,
-                Increment = 256,
-                Value = Math.Max(0, Math.Min(1000000, config.ScheduleSpeedLimitKbps)),
-                BackColor = DarkTheme.BgCanvas,
-                ForeColor = DarkTheme.TextPrimary,
-                BorderStyle = BorderStyle.None
-            };
-            RoundedCardPanel boxSchedCap = DarkTheme.CreateRoundedInputContainer(numSchedCap, 140, 216, 118, 32, 8);
+            TextBox txtSchedCap;
+            RoundedCardPanel boxSchedCap = DarkTheme.CreateRoundedTextBox(140, 216, 118, 32, false, out txtSchedCap);
+            DarkTheme.SetCueBanner(txtSchedCap, "0 = default");
+            txtSchedCap.Text = FormatUtils.FormatSpeedLimitMbpsValue(config.ScheduleSpeedLimitKbps);
             Label lSchedHint = new BufferedLabel
             {
-                Text = "KB/s during active window (0 = default)",
+                Text = "Mbps during active window (0 = default)",
                 Location = new Point(266, 222),
                 Size = new Size(254, 20),
                 ForeColor = DarkTheme.TextMuted,
@@ -896,18 +856,40 @@ namespace HyperFetch
             };
             btnSave.Click += (s, e) =>
             {
+                int parsedSpeedKbps = ProbeDisplay.ParseSpeedLimitKbps(txtSpeed.Text, 2);
+                if (parsedSpeedKbps < 0)
+                {
+                    SelectTab(0);
+                    MessageBox.Show(this, "Enter a valid non-negative speed limit in Mbps (0 = Unlimited).", "Invalid Speed Limit - Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                int parsedSchedKbps = ProbeDisplay.ParseSpeedLimitKbps(txtSchedCap.Text, 2);
+                if (parsedSchedKbps < 0)
+                {
+                    SelectTab(2);
+                    MessageBox.Show(this, "Enter a valid non-negative window limit in Mbps (0 = default).", "Invalid Window Limit - Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
+                string rawProxy = txtProxy.Text.Trim();
+                string proxyErr;
+                if (!NetworkProxyHelper.TryValidateProxyUrl(rawProxy, out proxyErr))
+                {
+                    SelectTab(1);
+                    MessageBox.Show(this, proxyErr, "Invalid Proxy - Hyperfetch", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+
                 config.BaseDownloadDir = txtDir.Text.Trim();
                 config.DefaultConnections = (int)numConn.Value;
                 config.UseTempPartFile = chkPartFile.Checked;
                 config.ClipboardMonitorEnabled = chkClipboard.Checked;
                 config.UpdateRepo = txtRepo.Text.Trim();
 
-                config.ProxyUrl = txtProxy.Text.Trim();
-                config.ProxyForAllRequests = rbProxyAll.Checked;
+                config.ProxyUrl = rawProxy;
+                config.ProxyForAllRequests = !string.IsNullOrEmpty(rawProxy);
                 config.UseSystemProxy = chkSysProxy.Checked;
-                config.GofileToken = txtGofileToken.Text.Trim();
-                string salt = txtGofileSalt.Text.Trim();
-                config.GofileWtSalt = string.IsNullOrWhiteSpace(salt) ? Gofile.DefaultWtSalt : salt;
                 config.HostRules = editedRules;
 
                 config.MaxConcurrentDownloads = (int)numConc.Value;
@@ -915,7 +897,7 @@ namespace HyperFetch
                 config.SchedulerEnabled = chkSched.Checked;
                 config.ScheduleStartHour = (int)numStartH.Value;
                 config.ScheduleEndHour = (int)numEndH.Value;
-                config.ScheduleSpeedLimitKbps = (int)numSchedCap.Value;
+                config.ScheduleSpeedLimitKbps = parsedSchedKbps;
 
                 config.CapturedExtensions = txtExts.Text.Trim();
                 config.ExcludedHosts = txtExcluded.Text.Trim();
@@ -928,7 +910,8 @@ namespace HyperFetch
                 config.PostQueueAction = cmbPower.SelectedItem != null ? cmbPower.SelectedItem.ToString() : "None";
                 config.CategoryFolders = editedCatFolders;
 
-                NewSpeedLimitKbps = (int)numSpeed.Value;
+                NewSpeedLimitKbps = parsedSpeedKbps;
+                config.SpeedLimitUnit = "Mbps";
                 NewThemeMode = rbLight.Checked ? "Light" : "Dark";
                 config.SpeedLimitKbps = NewSpeedLimitKbps;
                 config.ThemeMode = NewThemeMode;
@@ -943,158 +926,6 @@ namespace HyperFetch
 
             card.Controls.AddRange(new Control[] { btnSave, btnCancel });
             SelectTab(0);
-        }
-    }
-
-    public class CustomSpeedDialog : Form
-    {
-        public int SelectedSpeedLimitKbps { get; private set; }
-
-        public CustomSpeedDialog(int currentKbps)
-        {
-            SelectedSpeedLimitKbps = currentKbps;
-
-            this.Text = "Custom Speed Limit - Hyperfetch";
-            this.Size = new Size(446, 266);
-            this.StartPosition = FormStartPosition.CenterParent;
-            this.FormBorderStyle = FormBorderStyle.FixedDialog;
-            this.MaximizeBox = false;
-            this.MinimizeBox = false;
-            this.Padding = new Padding(12);
-            DarkTheme.ApplyDarkWindowChrome(this);
-            this.Font = DarkTheme.Ui(9F, FontStyle.Regular);
-
-            RoundedCardPanel card = new RoundedCardPanel();
-            card.Dock = DockStyle.Fill;
-            card.CornerRadius = 12;
-            card.FillColor = DarkTheme.BgSurface;
-            card.StrokeColor = DarkTheme.BorderSubtle;
-            this.Controls.Add(card);
-
-            BufferedLabel lblTitle = new BufferedLabel
-            {
-                Text = "Custom Speed Limit",
-                Location = new Point(20, 18),
-                Size = new Size(370, 22),
-                Font = DarkTheme.Display(11F, FontStyle.Bold),
-                ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgSurface
-            };
-
-            BufferedLabel lblSub = new BufferedLabel
-            {
-                Text = "Set a custom global cap across active connections.",
-                Location = new Point(20, 42),
-                Size = new Size(376, 18),
-                Font = DarkTheme.Ui(8.5F, FontStyle.Regular),
-                ForeColor = DarkTheme.TextMuted,
-                BackColor = DarkTheme.BgSurface
-            };
-
-            bool startMb = currentKbps >= 1024 && (currentKbps % 1024 == 0);
-            TextBox txtVal;
-            RoundedCardPanel boxVal = DarkTheme.CreateRoundedTextBox(20, 74, 214, 36, false, out txtVal);
-            if (currentKbps <= 0)
-                txtVal.Text = "0";
-            else if (startMb)
-                txtVal.Text = (currentKbps / 1024).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            else
-                txtVal.Text = currentKbps.ToString(System.Globalization.CultureInfo.InvariantCulture);
-
-            RadioButton rbKb = new RadioButton
-            {
-                Text = "KB/s",
-                Checked = !startMb,
-                Location = new Point(246, 80),
-                Size = new Size(68, 24),
-                ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgSurface,
-                Font = DarkTheme.Ui(9F, FontStyle.Bold)
-            };
-
-            RadioButton rbMb = new RadioButton
-            {
-                Text = "MB/s",
-                Checked = startMb,
-                Location = new Point(320, 80),
-                Size = new Size(72, 24),
-                ForeColor = DarkTheme.TextPrimary,
-                BackColor = DarkTheme.BgSurface,
-                Font = DarkTheme.Ui(9F, FontStyle.Bold)
-            };
-
-            BufferedLabel lblHint = new BufferedLabel
-            {
-                Text = "0 = Unlimited  ·  1 MB/s = 1024 KB/s  ·  Max 1,000,000 KB/s",
-                Location = new Point(20, 118),
-                Size = new Size(382, 18),
-                Font = DarkTheme.Ui(8.25F, FontStyle.Regular),
-                ForeColor = DarkTheme.TextMuted,
-                BackColor = DarkTheme.BgSurface
-            };
-
-            BufferedLabel lblErr = new BufferedLabel
-            {
-                Text = "",
-                Location = new Point(20, 138),
-                Size = new Size(382, 18),
-                Font = DarkTheme.Ui(8.25F, FontStyle.Bold),
-                ForeColor = DarkTheme.TextAccentDanger,
-                BackColor = DarkTheme.BgSurface
-            };
-
-            Font btnFont = DarkTheme.Ui(9F, FontStyle.Regular);
-            Font btnBold = DarkTheme.Display(9F, FontStyle.Bold);
-
-            RoundedButton btnUnlimited = DarkTheme.CreateRoundedActionButton("Unlimited", 20, 166, 108, 36, DarkTheme.BgElevated, btnFont);
-            btnUnlimited.CornerRadius = 18;
-            btnUnlimited.ShowBorder = true;
-
-            RoundedButton btnApply = DarkTheme.CreateRoundedActionButton("Apply", 184, 166, 104, 36, DarkTheme.AccentPrimary, btnBold);
-            btnApply.CornerRadius = 18;
-
-            RoundedButton btnCancel = DarkTheme.CreateRoundedActionButton("Cancel", 298, 166, 104, 36, DarkTheme.BgElevated, btnFont);
-            btnCancel.CornerRadius = 18;
-            btnCancel.ShowBorder = true;
-
-            btnUnlimited.Click += (s, e) =>
-            {
-                SelectedSpeedLimitKbps = 0;
-                this.DialogResult = DialogResult.OK;
-                this.Hide();
-                this.Close();
-            };
-
-            btnApply.Click += (s, e) =>
-            {
-                int kbps = ProbeDisplay.ParseSpeedLimitKbps(txtVal.Text, rbMb.Checked);
-                if (kbps < 0)
-                {
-                    lblErr.Text = "Enter a valid non-negative number (e.g. 512 or 2.5).";
-                    return;
-                }
-                SelectedSpeedLimitKbps = kbps;
-                this.DialogResult = DialogResult.OK;
-                this.Hide();
-                this.Close();
-            };
-
-            btnCancel.Click += (s, e) =>
-            {
-                this.DialogResult = DialogResult.Cancel;
-                this.Close();
-            };
-
-            this.AcceptButton = btnApply;
-            this.CancelButton = btnCancel;
-
-            card.Controls.AddRange(new Control[]
-            {
-                lblTitle, lblSub,
-                boxVal, rbKb, rbMb,
-                lblHint, lblErr,
-                btnUnlimited, btnApply, btnCancel
-            });
         }
     }
 

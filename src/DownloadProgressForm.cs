@@ -7,20 +7,38 @@ using System.Windows.Forms;
 
 namespace HyperFetch
 {
+    public sealed class DownloadWindowSettingsContext
+    {
+        public AppConfig Config { get; set; }
+        public Action<int> OnApplyGlobalSpeedLimit { get; set; }
+        public Action<DownloadItem, int, int, int> OnApplyItemSettings { get; set; }
+        public Action OnConfigSaved { get; set; }
+        public Func<Form, bool> OnOpenFullSettings { get; set; }
+    }
+
     public class DownloadProgressForm : Form
     {
         private readonly DownloadItem _item;
         private readonly Action<DownloadItem> _onTogglePauseResume;
         private readonly Point? _initialAnchorCenter;
+        private readonly DownloadWindowSettingsContext _settingsContext;
         private bool _hasPositioned;
         private bool _preserveOffscreen;
         private System.Windows.Forms.Timer _uiTimer;
         private bool _isCompletedMode;
         private bool _manualDetailsMode;
         private bool _partInfoExpanded = true;
+        private int _activeTab = 0; // 0 = Info, 1 = Settings
+        private bool _settingsExpandedFromCollapsed;
+        private bool _lastThemeIsLight = DarkTheme.IsLightMode;
 
         // In-progress view
         private Panel _pnlInProgress;
+        private RoundedCardPanel _statsCard;
+        private BufferedPanel _pnlInfoBody;
+        private BufferedPanel _pnlSettingsBody;
+        private BufferedPanel _meterHost;
+        private BufferedPanel _midActions;
         private Label _lblUrl;
         private Label _lblStatus;
         private Label _lblServer;
@@ -40,11 +58,28 @@ namespace HyperFetch
         private BufferedListView _lvSegments;
         private RoundedCardPanel _segmentsCard;
         private RoundedButton _btnTabInfo;
+        private RoundedButton _btnTabSettings;
         private RoundedButton _btnPartInfoToggle;
         private RoundedButton _btnPauseResume;
         private RoundedButton _btnOpenFolder;
         private RoundedButton _btnOpenFile;
         private RoundedButton _btnReturnSummary;
+
+        // Settings tab controls
+        private TextBox _txtSpeedLimit;
+        private BufferedLabel _lblSpeedConvert;
+        private NumericUpDown _numConn;
+        private NumericUpDown _numMaxConc;
+        private TextBox _txtProxy;
+        private CheckBox _chkSysProxy;
+        private CheckBox _chkAutoStart;
+        private CheckBox _chkPartFile;
+        private CheckBox _chkShowPopup;
+        private CheckBox _chkCompletePopup;
+        private BufferedLabel _lblSettingsFeedback;
+        private RoundedButton _btnMoreSettings;
+        private RoundedButton _btnSettingsReset;
+        private RoundedButton _btnSettingsApply;
 
         // Completed view
         private Panel _pnlCompleted;
@@ -76,17 +111,24 @@ namespace HyperFetch
         private string _lastTipSha;
 
         public bool IsCompletedView { get { return _isCompletedMode; } }
+        public int ActiveTabIndex { get { return _activeTab; } }
 
         public DownloadProgressForm(DownloadItem item, Action<DownloadItem> onTogglePauseResume)
-            : this(item, onTogglePauseResume, null)
+            : this(item, onTogglePauseResume, null, null)
         {
         }
 
         public DownloadProgressForm(DownloadItem item, Action<DownloadItem> onTogglePauseResume, Point? anchorCenter)
+            : this(item, onTogglePauseResume, anchorCenter, null)
+        {
+        }
+
+        public DownloadProgressForm(DownloadItem item, Action<DownloadItem> onTogglePauseResume, Point? anchorCenter, DownloadWindowSettingsContext settingsContext)
         {
             _item = item;
             _onTogglePauseResume = onTogglePauseResume;
             _initialAnchorCenter = anchorCenter;
+            _settingsContext = settingsContext;
             CloseAfterOpenAction = true;
             _tip = new ToolTip();
             _tip.InitialDelay = 500;
@@ -243,9 +285,10 @@ namespace HyperFetch
             _pnlInProgress.BackColor = DarkTheme.BgCanvas;
 
             // -----------------------------------------------------------------
-            // 1. TOP INFO CARD (Tab Header + Key-Value Rows)
+            // 1. TOP INFO / SETTINGS CARD (Tab Header + Info / Settings Views)
             // -----------------------------------------------------------------
             RoundedCardPanel statsCard = new RoundedCardPanel();
+            _statsCard = statsCard;
             statsCard.Size = new Size(636, 228);
             statsCard.Dock = DockStyle.Top;
             statsCard.Height = 228;
@@ -267,12 +310,30 @@ namespace HyperFetch
             _btnTabInfo.IconName = "info";
             _btnTabInfo.Font = DarkTheme.Ui(9F, FontStyle.Bold);
             _btnTabInfo.Location = new Point(6, 4);
-            _btnTabInfo.Size = new Size(88, 30);
+            _btnTabInfo.Size = new Size(82, 30);
             _btnTabInfo.CornerRadius = 7;
             _btnTabInfo.Variant = ButtonVariant.Ghost;
             _btnTabInfo.BaseColor = DarkTheme.BgSurface;
+            _btnTabInfo.BorderColor = DarkTheme.AccentPrimary;
+            _btnTabInfo.ShowBorder = true;
             _btnTabInfo.ForeColor = DarkTheme.TextPrimary;
+            _btnTabInfo.Click += (s, e) => SelectTab(0);
             tabHeader.Controls.Add(_btnTabInfo);
+
+            _btnTabSettings = new RoundedButton();
+            _btnTabSettings.Text = "Settings";
+            _btnTabSettings.IconName = "settings";
+            _btnTabSettings.Font = DarkTheme.Ui(9F, FontStyle.Bold);
+            _btnTabSettings.Location = new Point(94, 4);
+            _btnTabSettings.Size = new Size(106, 30);
+            _btnTabSettings.CornerRadius = 7;
+            _btnTabSettings.Variant = ButtonVariant.Ghost;
+            _btnTabSettings.BaseColor = DarkTheme.BgHeader;
+            _btnTabSettings.BorderColor = DarkTheme.BorderSubtle;
+            _btnTabSettings.ShowBorder = false;
+            _btnTabSettings.ForeColor = DarkTheme.TextSecondary;
+            _btnTabSettings.Click += (s, e) => SelectTab(1);
+            tabHeader.Controls.Add(_btnTabSettings);
 
             _lblHeroPercent = new BufferedLabel();
             _lblHeroPercent.Text = "0.0%";
@@ -296,58 +357,60 @@ namespace HyperFetch
             _lblPartsBadge.BackColor = DarkTheme.BgHeader;
             tabHeader.Controls.Add(_lblPartsBadge);
 
-            statsCard.Controls.Add(tabHeader);
+            _pnlInfoBody = new BufferedPanel();
+            _pnlInfoBody.Dock = DockStyle.Fill;
+            _pnlInfoBody.BackColor = DarkTheme.BgSurface;
 
-            int keyX = 18;
-            int valX = 114;
+            int keyX = 14;
+            int valX = 110;
             int valFullW = statsCard.Width - valX - 18;
             int valSplitW = statsCard.Width - valX - 182;
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 46, "Name:"));
-            _lblHeroFile = MakeValueLabel(valX, 46, valFullW, _item.FileName);
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 8, "Name:"));
+            _lblHeroFile = MakeValueLabel(valX, 8, valFullW, _item.FileName);
             _lblHeroFile.Font = DarkTheme.Ui(9.25F, FontStyle.Bold);
-            statsCard.Controls.Add(_lblHeroFile);
+            _pnlInfoBody.Controls.Add(_lblHeroFile);
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 70, "URL:"));
-            _lblUrl = MakeValueLabel(valX, 70, valFullW, _item.Url);
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 32, "URL:"));
+            _lblUrl = MakeValueLabel(valX, 32, valFullW, _item.Url);
             _lblUrl.Font = DarkTheme.Ui(8.5F, FontStyle.Regular);
             _lblUrl.ForeColor = DarkTheme.TextMuted;
-            statsCard.Controls.Add(_lblUrl);
+            _pnlInfoBody.Controls.Add(_lblUrl);
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 94, "Status:"));
-            _lblStatus = MakeValueLabel(valX, 94, valSplitW, _item.Status);
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 56, "Status:"));
+            _lblStatus = MakeValueLabel(valX, 56, valSplitW, _item.Status);
             _lblStatus.Font = DarkTheme.Ui(9.25F, FontStyle.Bold);
-            statsCard.Controls.Add(_lblStatus);
+            _pnlInfoBody.Controls.Add(_lblStatus);
 
-            _lblResume = MakeRightBadgeLabel(statsCard.Width - 172, 94, 154, "Resume: Yes", DarkTheme.TextAccentSuccess);
-            statsCard.Controls.Add(_lblResume);
+            _lblResume = MakeRightBadgeLabel(statsCard.Width - 172, 56, 154, "Resume: Yes", DarkTheme.TextAccentSuccess);
+            _pnlInfoBody.Controls.Add(_lblResume);
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 118, "Server:"));
-            _lblServer = MakeValueLabel(valX, 118, valSplitW, ProbeDisplay.ServerLocationLabel(_item));
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 80, "Server:"));
+            _lblServer = MakeValueLabel(valX, 80, valSplitW, ProbeDisplay.ServerLocationLabel(_item));
             _lblServer.Font = DarkTheme.Ui(9F, FontStyle.Regular);
-            statsCard.Controls.Add(_lblServer);
+            _pnlInfoBody.Controls.Add(_lblServer);
 
-            _lblLatencyBadge = MakeRightBadgeLabel(statsCard.Width - 172, 118, 154, "Latency: -", DarkTheme.TextMuted);
-            statsCard.Controls.Add(_lblLatencyBadge);
+            _lblLatencyBadge = MakeRightBadgeLabel(statsCard.Width - 172, 80, 154, "Latency: -", DarkTheme.TextMuted);
+            _pnlInfoBody.Controls.Add(_lblLatencyBadge);
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 142, "Transfer:"));
-            _lblDownloaded = MakeValueLabel(valX, 142, valSplitW, "-");
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 104, "Transfer:"));
+            _lblDownloaded = MakeValueLabel(valX, 104, valSplitW, "-");
             _lblDownloaded.Font = DarkTheme.Ui(9F, FontStyle.Regular);
-            statsCard.Controls.Add(_lblDownloaded);
+            _pnlInfoBody.Controls.Add(_lblDownloaded);
 
-            _lblSize = MakeRightBadgeLabel(statsCard.Width - 172, 142, 154, "Size: -", DarkTheme.TextSecondary);
-            statsCard.Controls.Add(_lblSize);
+            _lblSize = MakeRightBadgeLabel(statsCard.Width - 172, 104, 154, "Size: -", DarkTheme.TextSecondary);
+            _pnlInfoBody.Controls.Add(_lblSize);
 
-            statsCard.Controls.Add(MakeKeyLabel(keyX, 166, "Speed:"));
-            _lblSpeed = MakeValueLabel(valX, 166, valSplitW, "-");
+            _pnlInfoBody.Controls.Add(MakeKeyLabel(keyX, 128, "Speed:"));
+            _lblSpeed = MakeValueLabel(valX, 128, valSplitW, "-");
             _lblSpeed.Font = DarkTheme.Ui(9.25F, FontStyle.Bold);
-            statsCard.Controls.Add(_lblSpeed);
+            _pnlInfoBody.Controls.Add(_lblSpeed);
 
-            _lblEta = MakeRightBadgeLabel(statsCard.Width - 216, 166, 198, "ETA: -", DarkTheme.TextSecondary);
-            statsCard.Controls.Add(_lblEta);
+            _lblEta = MakeRightBadgeLabel(statsCard.Width - 216, 128, 198, "ETA: -", DarkTheme.TextSecondary);
+            _pnlInfoBody.Controls.Add(_lblEta);
 
             _lblNotice = new BufferedLabel();
-            _lblNotice.Location = new Point(keyX, 194);
+            _lblNotice.Location = new Point(keyX, 156);
             _lblNotice.Size = new Size(statsCard.Width - (keyX * 2), 20);
             _lblNotice.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _lblNotice.Font = DarkTheme.Ui(8.5F, FontStyle.Regular);
@@ -355,19 +418,19 @@ namespace HyperFetch
             _lblNotice.BackColor = DarkTheme.BgSurface;
             _lblNotice.AutoEllipsis = true;
             _lblNotice.Visible = false;
-            statsCard.Controls.Add(_lblNotice);
+            _pnlInfoBody.Controls.Add(_lblNotice);
 
             _verifyBanner = new VerifyingNoticeBanner();
-            _verifyBanner.Location = new Point(keyX, 192);
+            _verifyBanner.Location = new Point(keyX, 154);
             _verifyBanner.Size = new Size(statsCard.Width - (keyX * 2), 28);
             _verifyBanner.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _verifyBanner.Visible = false;
-            statsCard.Controls.Add(_verifyBanner);
+            _pnlInfoBody.Controls.Add(_verifyBanner);
 
             Action layoutStatsRows = () =>
             {
-                int cw = Math.Max(420, statsCard.ClientSize.Width);
-                int rMargin = 16;
+                int cw = Math.Max(420, _pnlInfoBody.ClientSize.Width);
+                int rMargin = 12;
                 int badgeW = 148;
                 int badgeX = cw - rMargin - badgeW;
                 int etaW = 192;
@@ -376,26 +439,34 @@ namespace HyperFetch
                 int sW = Math.Max(100, badgeX - 10 - valX);
                 int spW = Math.Max(100, etaX - 10 - valX);
 
-                _lblHeroFile.SetBounds(valX, 46, fW, 20);
-                _lblUrl.SetBounds(valX, 70, fW, 20);
-                _lblStatus.SetBounds(valX, 94, sW, 20);
-                _lblResume.SetBounds(badgeX, 94, badgeW, 20);
-                _lblServer.SetBounds(valX, 118, sW, 20);
-                _lblLatencyBadge.SetBounds(badgeX, 118, badgeW, 20);
-                _lblDownloaded.SetBounds(valX, 142, sW, 20);
-                _lblSize.SetBounds(badgeX, 142, badgeW, 20);
-                _lblSpeed.SetBounds(valX, 166, spW, 20);
-                _lblEta.SetBounds(etaX, 166, etaW, 20);
-                _lblNotice.SetBounds(keyX, 194, Math.Max(120, cw - (keyX * 2)), 20);
-                _verifyBanner.SetBounds(keyX, 192, Math.Max(120, cw - (keyX * 2)), 28);
+                _lblHeroFile.SetBounds(valX, 8, fW, 20);
+                _lblUrl.SetBounds(valX, 32, fW, 20);
+                _lblStatus.SetBounds(valX, 56, sW, 20);
+                _lblResume.SetBounds(badgeX, 56, badgeW, 20);
+                _lblServer.SetBounds(valX, 80, sW, 20);
+                _lblLatencyBadge.SetBounds(badgeX, 80, badgeW, 20);
+                _lblDownloaded.SetBounds(valX, 104, sW, 20);
+                _lblSize.SetBounds(badgeX, 104, badgeW, 20);
+                _lblSpeed.SetBounds(valX, 128, spW, 20);
+                _lblEta.SetBounds(etaX, 128, etaW, 20);
+                _lblNotice.SetBounds(keyX, 156, Math.Max(120, cw - (keyX * 2)), 20);
+                _verifyBanner.SetBounds(keyX, 154, Math.Max(120, cw - (keyX * 2)), 28);
             };
-            statsCard.Layout += (s, e) => layoutStatsRows();
+            _pnlInfoBody.Layout += (s, e) => layoutStatsRows();
             layoutStatsRows();
+
+            _pnlSettingsBody = BuildSettingsPanel();
+            _pnlSettingsBody.Visible = false;
+
+            statsCard.Controls.Add(_pnlSettingsBody);
+            statsCard.Controls.Add(_pnlInfoBody);
+            statsCard.Controls.Add(tabHeader);
 
             // -----------------------------------------------------------------
             // 2. FULL-WIDTH PILL GRADIENT PROGRESS BAR
             // -----------------------------------------------------------------
             BufferedPanel meterHost = new BufferedPanel();
+            _meterHost = meterHost;
             meterHost.Dock = DockStyle.Top;
             meterHost.Height = 30;
             meterHost.Padding = new Padding(0, 8, 0, 6);
@@ -410,6 +481,7 @@ namespace HyperFetch
             // 3. MIDDLE ACTION BAR (^ Part Info  ...  Open file | Open folder | Pause | Close)
             // -----------------------------------------------------------------
             BufferedPanel midActions = new BufferedPanel();
+            _midActions = midActions;
             midActions.Dock = DockStyle.Top;
             midActions.Height = 44;
             midActions.BackColor = DarkTheme.BgCanvas;
@@ -533,6 +605,512 @@ namespace HyperFetch
             TextRenderer.DrawText(g, label, DarkTheme.PaintFontMetricSmall,
                 new Rectangle(x + 10, y - 5, 62, 18), DarkTheme.TextMuted,
                 TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+
+        private AppConfig GetEffectiveConfig()
+        {
+            if (_settingsContext != null && _settingsContext.Config != null)
+                return _settingsContext.Config;
+            if (NetworkProxyHelper.ActiveConfig != null)
+                return NetworkProxyHelper.ActiveConfig;
+            return new AppConfig();
+        }
+
+        private BufferedPanel BuildSettingsPanel()
+        {
+            BufferedPanel body = new BufferedPanel();
+            body.Dock = DockStyle.Fill;
+            body.BackColor = DarkTheme.BgSurface;
+            body.AutoScroll = false;
+
+            Font secFont = DarkTheme.Ui(8.5F, FontStyle.Bold);
+            Font lblFont = DarkTheme.Ui(8.5F, FontStyle.Regular);
+
+            // ---- Section 1: Speed Limiter ----
+            RoundedCardPanel secSpeed = new RoundedCardPanel
+            {
+                Location = new Point(10, 8),
+                Size = new Size(608, 88),
+                CornerRadius = 8,
+                FillColor = DarkTheme.BgCanvas,
+                StrokeColor = DarkTheme.BorderSubtle
+            };
+            BufferedLabel hdrSpeed = new BufferedLabel
+            {
+                Text = "Speed Limiter",
+                Location = new Point(14, 8),
+                Size = new Size(200, 18),
+                Font = secFont,
+                ForeColor = DarkTheme.AccentOnSurface,
+                BackColor = DarkTheme.BgCanvas
+            };
+
+            BufferedLabel lblMaxSpeed = new BufferedLabel
+            {
+                Text = "Max speed",
+                Location = new Point(14, 36),
+                Size = new Size(72, 20),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextMuted,
+                BackColor = DarkTheme.BgCanvas
+            };
+            RoundedCardPanel boxSpeed = DarkTheme.CreateRoundedTextBox(90, 31, 108, 30, false, out _txtSpeedLimit);
+            DarkTheme.SetCueBanner(_txtSpeedLimit, "0 = Unlimited");
+
+            BufferedLabel lblMbpsUnit = new BufferedLabel
+            {
+                Text = "Mbps",
+                Location = new Point(208, 36),
+                Size = new Size(56, 20),
+                Font = DarkTheme.Ui(9F, FontStyle.Bold),
+                ForeColor = DarkTheme.TextPrimary,
+                BackColor = DarkTheme.BgCanvas
+            };
+
+            _lblSpeedConvert = new BufferedLabel
+            {
+                Text = "Unlimited (no max cap).",
+                Location = new Point(90, 64),
+                Size = new Size(504, 18),
+                Font = DarkTheme.Ui(8F, FontStyle.Regular),
+                ForeColor = DarkTheme.TextMuted,
+                BackColor = DarkTheme.BgCanvas,
+                AutoEllipsis = true
+            };
+
+            _txtSpeedLimit.TextChanged += (s, e) => UpdateSpeedConversionHint();
+
+            secSpeed.Controls.AddRange(new Control[]
+            {
+                hdrSpeed, lblMaxSpeed, boxSpeed, lblMbpsUnit, _lblSpeedConvert
+            });
+
+            // ---- Section 2: Connections ----
+            RoundedCardPanel secConn = new RoundedCardPanel
+            {
+                Location = new Point(10, 108),
+                Size = new Size(608, 68),
+                CornerRadius = 8,
+                FillColor = DarkTheme.BgCanvas,
+                StrokeColor = DarkTheme.BorderSubtle
+            };
+            BufferedLabel hdrConn = new BufferedLabel
+            {
+                Text = "Connections",
+                Location = new Point(14, 7),
+                Size = new Size(200, 18),
+                Font = secFont,
+                ForeColor = DarkTheme.AccentOnSurface,
+                BackColor = DarkTheme.BgCanvas
+            };
+
+            BufferedLabel lblConn = new BufferedLabel { Text = "Connections", Location = new Point(14, 34), Size = new Size(80, 20), Font = lblFont, ForeColor = DarkTheme.TextMuted, BackColor = DarkTheme.BgCanvas };
+            _numConn = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 8, BackColor = DarkTheme.BgCanvas, ForeColor = DarkTheme.TextPrimary, BorderStyle = BorderStyle.None };
+            RoundedCardPanel boxConn = DarkTheme.CreateRoundedInputContainer(_numConn, 98, 29, 78, 30, 8);
+
+            BufferedLabel lblMaxConc = new BufferedLabel { Text = "Max concurrent", Location = new Point(216, 34), Size = new Size(102, 20), Font = lblFont, ForeColor = DarkTheme.TextMuted, BackColor = DarkTheme.BgCanvas };
+            _numMaxConc = new NumericUpDown { Minimum = 1, Maximum = 16, Value = 3, BackColor = DarkTheme.BgCanvas, ForeColor = DarkTheme.TextPrimary, BorderStyle = BorderStyle.None };
+            RoundedCardPanel boxMaxConc = DarkTheme.CreateRoundedInputContainer(_numMaxConc, 322, 29, 78, 30, 8);
+
+            BufferedLabel lblConnHint = new BufferedLabel { Text = "parallel downloads", Location = new Point(408, 34), Size = new Size(182, 20), Font = DarkTheme.Ui(8F, FontStyle.Regular), ForeColor = DarkTheme.TextMuted, BackColor = DarkTheme.BgCanvas };
+
+            secConn.Controls.AddRange(new Control[]
+            {
+                hdrConn,
+                lblConn, boxConn,
+                lblMaxConc, boxMaxConc, lblConnHint
+            });
+
+            // ---- Section 3: Proxy ----
+            RoundedCardPanel secProxy = new RoundedCardPanel
+            {
+                Location = new Point(10, 188),
+                Size = new Size(608, 92),
+                CornerRadius = 8,
+                FillColor = DarkTheme.BgCanvas,
+                StrokeColor = DarkTheme.BorderSubtle
+            };
+            BufferedLabel hdrProxy = new BufferedLabel
+            {
+                Text = "Proxy",
+                Location = new Point(14, 7),
+                Size = new Size(200, 18),
+                Font = secFont,
+                ForeColor = DarkTheme.AccentOnSurface,
+                BackColor = DarkTheme.BgCanvas
+            };
+
+            BufferedLabel lblProxy = new BufferedLabel
+            {
+                Text = "Proxy URL",
+                Location = new Point(14, 33),
+                Size = new Size(72, 20),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextMuted,
+                BackColor = DarkTheme.BgCanvas
+            };
+            RoundedCardPanel boxProxy = DarkTheme.CreateRoundedTextBox(90, 28, 504, 30, false, out _txtProxy);
+            DarkTheme.SetCueBanner(_txtProxy, "http:// or socks5://user:pass@host:port (blank = direct)");
+
+            _chkSysProxy = new CheckBox
+            {
+                Text = "Use Windows system proxy when Proxy URL is blank",
+                Location = new Point(90, 62),
+                Size = new Size(460, 22),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextSecondary,
+                BackColor = DarkTheme.BgCanvas
+            };
+
+            secProxy.Controls.AddRange(new Control[]
+            {
+                hdrProxy, lblProxy, boxProxy, _chkSysProxy
+            });
+
+            // ---- Section 4: General Options ----
+            RoundedCardPanel secOpts = new RoundedCardPanel
+            {
+                Location = new Point(10, 292),
+                Size = new Size(608, 60),
+                CornerRadius = 8,
+                FillColor = DarkTheme.BgCanvas,
+                StrokeColor = DarkTheme.BorderSubtle
+            };
+            _chkAutoStart = new CheckBox
+            {
+                Text = "Auto-start new captures",
+                Location = new Point(14, 7),
+                Size = new Size(272, 22),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextSecondary,
+                BackColor = DarkTheme.BgCanvas
+            };
+            _chkPartFile = new CheckBox
+            {
+                Text = "Use .hfpart temp file until verified",
+                Location = new Point(298, 7),
+                Size = new Size(292, 22),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextSecondary,
+                BackColor = DarkTheme.BgCanvas
+            };
+            _chkShowPopup = new CheckBox
+            {
+                Text = "Open progress window on capture",
+                Location = new Point(14, 31),
+                Size = new Size(272, 22),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextSecondary,
+                BackColor = DarkTheme.BgCanvas
+            };
+            _chkCompletePopup = new CheckBox
+            {
+                Text = "Show completion popup when finished",
+                Location = new Point(298, 31),
+                Size = new Size(292, 22),
+                Font = lblFont,
+                ForeColor = DarkTheme.TextSecondary,
+                BackColor = DarkTheme.BgCanvas
+            };
+            secOpts.Controls.AddRange(new Control[] { _chkAutoStart, _chkPartFile, _chkShowPopup, _chkCompletePopup });
+
+            // ---- Bottom Action Bar ----
+            _lblSettingsFeedback = new BufferedLabel
+            {
+                Text = "",
+                Location = new Point(12, 370),
+                Size = new Size(290, 24),
+                Font = DarkTheme.Ui(8.25F, FontStyle.Bold),
+                ForeColor = DarkTheme.TextMuted,
+                BackColor = DarkTheme.BgSurface,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+
+            _btnMoreSettings = DarkTheme.CreateRoundedActionButton("More...", 310, 366, 92, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.75F, FontStyle.Regular));
+            _btnMoreSettings.CornerRadius = 16;
+            _btnMoreSettings.ShowBorder = true;
+            _btnMoreSettings.Click += (s, e) => OpenMoreSettings();
+
+            _btnSettingsReset = DarkTheme.CreateRoundedActionButton("Reset", 410, 366, 86, 32, DarkTheme.BgElevated, DarkTheme.Ui(8.75F, FontStyle.Regular));
+            _btnSettingsReset.CornerRadius = 16;
+            _btnSettingsReset.ShowBorder = true;
+            _btnSettingsReset.Click += (s, e) =>
+            {
+                LoadSettingsIntoControls();
+                SetSettingsFeedback("Reloaded saved settings.", DarkTheme.TextMuted);
+            };
+
+            _btnSettingsApply = DarkTheme.CreateRoundedActionButton("Apply", 504, 366, 114, 32, DarkTheme.AccentPrimary, DarkTheme.Display(9F, FontStyle.Bold));
+            _btnSettingsApply.CornerRadius = 16;
+            _btnSettingsApply.Click += (s, e) => ApplySettingsFromControls();
+
+            body.Controls.AddRange(new Control[]
+            {
+                secSpeed, secConn, secProxy, secOpts,
+                _lblSettingsFeedback, _btnMoreSettings, _btnSettingsReset, _btnSettingsApply
+            });
+
+            Action layoutSettings = () =>
+            {
+                int bw = Math.Max(580, body.ClientSize.Width);
+                int cardW = bw - 20;
+                secSpeed.SetBounds(10, 8, cardW, 88);
+                secConn.SetBounds(10, 108, cardW, 68);
+                secProxy.SetBounds(10, 188, cardW, 92);
+                secOpts.SetBounds(10, 292, cardW, 60);
+                _lblSpeedConvert.SetBounds(90, 64, Math.Max(200, cardW - 104), 18);
+                boxProxy.SetBounds(90, 28, Math.Max(200, cardW - 104), 30);
+                _btnSettingsApply.SetBounds(bw - 124, 366, 114, 32);
+                _btnSettingsReset.SetBounds(bw - 218, 366, 86, 32);
+                _btnMoreSettings.SetBounds(bw - 318, 366, 92, 32);
+                _lblSettingsFeedback.SetBounds(12, 370, Math.Max(120, bw - 340), 24);
+            };
+            body.Layout += (s, e) => layoutSettings();
+            layoutSettings();
+
+            LoadSettingsIntoControls();
+            return body;
+        }
+
+        private void SetSettingsFeedback(string message, Color color)
+        {
+            if (_lblSettingsFeedback == null) return;
+            _lblSettingsFeedback.ForeColor = color;
+            DarkTheme.SetControlText(_lblSettingsFeedback, message ?? "");
+        }
+
+        private void UpdateSpeedConversionHint()
+        {
+            if (_lblSpeedConvert == null || _txtSpeedLimit == null) return;
+            int kbps = ProbeDisplay.ParseSpeedLimitKbps(_txtSpeedLimit.Text, 2);
+            DarkTheme.SetControlText(_lblSpeedConvert, ProbeDisplay.FormatSpeedConversionHint(kbps));
+            _lblSpeedConvert.ForeColor = kbps < 0 ? DarkTheme.TextAccentDanger : DarkTheme.TextMuted;
+        }
+
+        private void PopulateSpeedFields(int kbps)
+        {
+            if (_txtSpeedLimit == null) return;
+            _txtSpeedLimit.Text = FormatUtils.FormatSpeedLimitMbpsValue(kbps);
+            UpdateSpeedConversionHint();
+        }
+
+        private void LoadSettingsIntoControls()
+        {
+            AppConfig cfg = GetEffectiveConfig();
+            PopulateSpeedFields(Math.Max(0, cfg.SpeedLimitKbps));
+
+            int conn = (_item != null && _item.MaxConnections > 0)
+                ? _item.MaxConnections
+                : (cfg.DefaultConnections > 0 ? cfg.DefaultConnections : AppConstants.DefaultConnections);
+            _numConn.Value = Math.Max(1, Math.Min(32, conn));
+            _numMaxConc.Value = Math.Max(1, Math.Min(16, cfg.MaxConcurrentDownloads <= 0 ? 3 : cfg.MaxConcurrentDownloads));
+
+            _txtProxy.Text = cfg.ProxyUrl ?? "";
+            _chkSysProxy.Checked = cfg.UseSystemProxy;
+
+            _chkAutoStart.Checked = cfg.AutoStartDownload;
+            _chkPartFile.Checked = cfg.UseTempPartFile;
+            _chkShowPopup.Checked = cfg.ShowProgressDialogOnCapture;
+            _chkCompletePopup.Checked = cfg.ShowCompletionPopup;
+        }
+
+        private void ApplySettingsFromControls()
+        {
+            int speedKbps = ProbeDisplay.ParseSpeedLimitKbps(_txtSpeedLimit.Text, 2);
+            if (speedKbps < 0)
+            {
+                SetSettingsFeedback("Invalid speed limit value (Mbps).", DarkTheme.TextAccentDanger);
+                return;
+            }
+            string rawProxy = (_txtProxy.Text ?? "").Trim();
+            string proxyErr;
+            if (!NetworkProxyHelper.TryValidateProxyUrl(rawProxy, out proxyErr))
+            {
+                SetSettingsFeedback(proxyErr ?? "Invalid proxy URL.", DarkTheme.TextAccentDanger);
+                return;
+            }
+
+            AppConfig cfg = GetEffectiveConfig();
+            bool wantProxyAll = !string.IsNullOrEmpty(rawProxy);
+            bool proxyChanged =
+                !string.Equals(cfg.ProxyUrl ?? "", rawProxy, StringComparison.Ordinal) ||
+                cfg.ProxyForAllRequests != wantProxyAll ||
+                cfg.UseSystemProxy != _chkSysProxy.Checked;
+
+            int conn = (int)_numConn.Value;
+            cfg.SpeedLimitUnit = "Mbps";
+            cfg.DefaultConnections = conn;
+            cfg.MaxConcurrentDownloads = (int)_numMaxConc.Value;
+            cfg.ProxyUrl = rawProxy;
+            cfg.ProxyForAllRequests = wantProxyAll;
+            cfg.UseSystemProxy = _chkSysProxy.Checked;
+            cfg.AutoStartDownload = _chkAutoStart.Checked;
+            cfg.UseTempPartFile = _chkPartFile.Checked;
+            cfg.ShowProgressDialogOnCapture = _chkShowPopup.Checked;
+            cfg.ShowCompletionPopup = _chkCompletePopup.Checked;
+
+            if (_settingsContext != null && _settingsContext.OnApplyGlobalSpeedLimit != null)
+            {
+                _settingsContext.OnApplyGlobalSpeedLimit(speedKbps);
+            }
+            else
+            {
+                cfg.SpeedLimitKbps = speedKbps;
+                GlobalSpeedLimiter.SetLimitKbps(speedKbps);
+            }
+
+            int prio = _item != null ? _item.Priority : 0;
+            if (_settingsContext != null && _settingsContext.OnApplyItemSettings != null)
+            {
+                _settingsContext.OnApplyItemSettings(_item, 0, conn, prio);
+            }
+            else if (_item != null)
+            {
+                _item.SpeedLimitKbps = 0;
+                _item.MaxConnections = conn;
+            }
+
+            if (_settingsContext != null && _settingsContext.OnConfigSaved != null)
+            {
+                _settingsContext.OnConfigSaved();
+            }
+            else
+            {
+                NetworkProxyHelper.ActiveConfig = cfg;
+                Gofile.GlobalOptions = GofileOptions.FromConfig(cfg);
+                try { StorageManager.SaveConfig(cfg); } catch { }
+            }
+
+            UpdateSpeedConversionHint();
+            bool activeTransfer = _item != null && (_item.Status == DownloadStatus.Downloading || _item.Status == DownloadStatus.Connecting);
+            if (proxyChanged && activeTransfer)
+                SetSettingsFeedback("Saved. Pause/Resume to apply new proxy to active streams.", DarkTheme.TextAccentWarn);
+            else
+                SetSettingsFeedback("Settings saved and applied.", DarkTheme.TextAccentSuccess);
+        }
+
+        private void OpenMoreSettings()
+        {
+            bool saved = false;
+            if (_settingsContext != null && _settingsContext.OnOpenFullSettings != null)
+            {
+                saved = _settingsContext.OnOpenFullSettings(this);
+            }
+            else
+            {
+                AppConfig cfg = GetEffectiveConfig();
+                using (OptionsDialog dlg = new OptionsDialog(cfg))
+                {
+                    if (dlg.ShowDialog(this) == DialogResult.OK)
+                    {
+                        saved = true;
+                        GlobalSpeedLimiter.SetLimitKbps(dlg.NewSpeedLimitKbps);
+                        NetworkProxyHelper.ActiveConfig = cfg;
+                        Gofile.GlobalOptions = GofileOptions.FromConfig(cfg);
+                    }
+                }
+            }
+            if (saved)
+            {
+                LoadSettingsIntoControls();
+                DarkTheme.ApplyThemeToControlTree(this);
+                _lastThemeIsLight = DarkTheme.IsLightMode;
+                UpdateTabButtonStyles();
+            }
+        }
+
+        private void UpdateTabButtonStyles()
+        {
+            if (_btnTabInfo != null)
+            {
+                bool infoActive = (_activeTab == 0);
+                _btnTabInfo.BaseColor = infoActive ? DarkTheme.BgSurface : DarkTheme.BgHeader;
+                _btnTabInfo.BorderColor = infoActive ? DarkTheme.AccentPrimary : DarkTheme.BorderSubtle;
+                _btnTabInfo.ShowBorder = infoActive;
+                _btnTabInfo.ForeColor = infoActive ? DarkTheme.TextPrimary : DarkTheme.TextSecondary;
+                _btnTabInfo.Invalidate();
+            }
+            if (_btnTabSettings != null)
+            {
+                bool settingsActive = (_activeTab == 1);
+                _btnTabSettings.BaseColor = settingsActive ? DarkTheme.BgSurface : DarkTheme.BgHeader;
+                _btnTabSettings.BorderColor = settingsActive ? DarkTheme.AccentPrimary : DarkTheme.BorderSubtle;
+                _btnTabSettings.ShowBorder = settingsActive;
+                _btnTabSettings.ForeColor = settingsActive ? DarkTheme.TextPrimary : DarkTheme.TextSecondary;
+                _btnTabSettings.Invalidate();
+            }
+        }
+
+        public void SelectTab(int index)
+        {
+            int next = index == 1 ? 1 : 0;
+            if (_activeTab == next && _pnlSettingsBody != null && _pnlSettingsBody.Visible == (next == 1))
+                return;
+
+            _activeTab = next;
+            UpdateTabButtonStyles();
+
+            if (next == 1)
+            {
+                LoadSettingsIntoControls();
+                SetSettingsFeedback("", DarkTheme.TextMuted);
+                _pnlInfoBody.Visible = false;
+                if (_meterHost != null) _meterHost.Visible = false;
+                if (_midActions != null) _midActions.Visible = false;
+                if (_segmentsCard != null) _segmentsCard.Visible = false;
+                _statsCard.Dock = DockStyle.Fill;
+                _pnlSettingsBody.Visible = true;
+                _pnlSettingsBody.BringToFront();
+
+                if (!_isCompletedMode && !_partInfoExpanded)
+                {
+                    _settingsExpandedFromCollapsed = true;
+                    int curW = Math.Max(660, this.Width);
+                    this.MinimumSize = new Size(660, 518);
+                    this.MaximumSize = Size.Empty;
+                    this.Size = new Size(curW, 542);
+                }
+                else if (!_isCompletedMode)
+                {
+                    this.MinimumSize = new Size(660, 518);
+                    this.MaximumSize = Size.Empty;
+                    if (this.Height < 518) this.Size = new Size(Math.Max(660, this.Width), 542);
+                }
+            }
+            else
+            {
+                _pnlSettingsBody.Visible = false;
+                _statsCard.Dock = DockStyle.Top;
+                _statsCard.Height = 228;
+                _pnlInfoBody.Visible = true;
+                if (_meterHost != null) _meterHost.Visible = true;
+                if (_midActions != null) _midActions.Visible = true;
+                if (_segmentsCard != null) _segmentsCard.Visible = _partInfoExpanded;
+
+                if (!_isCompletedMode)
+                {
+                    int curW = Math.Max(660, this.Width);
+                    if (_settingsExpandedFromCollapsed && !_partInfoExpanded)
+                    {
+                        _settingsExpandedFromCollapsed = false;
+                        this.MinimumSize = new Size(660, 374);
+                        this.MaximumSize = new Size(1600, 396);
+                        this.Size = new Size(curW, 378);
+                    }
+                    else if (_partInfoExpanded)
+                    {
+                        this.MinimumSize = new Size(660, 498);
+                        this.MaximumSize = Size.Empty;
+                    }
+                    else
+                    {
+                        this.MinimumSize = new Size(660, 374);
+                        this.MaximumSize = new Size(1600, 396);
+                    }
+                }
+            }
+            RefreshStats();
         }
 
         private void TogglePartInfoSection()
@@ -1183,9 +1761,15 @@ namespace HyperFetch
         {
             if (this.IsDisposed) return;
 
+            if (_lastThemeIsLight != DarkTheme.IsLightMode)
+            {
+                _lastThemeIsLight = DarkTheme.IsLightMode;
+                UpdateTabButtonStyles();
+            }
+
             if (_item.Status == "Completed")
             {
-                if (!_manualDetailsMode && !_isCompletedMode)
+                if (_activeTab != 1 && !_manualDetailsMode && !_isCompletedMode)
                 {
                     SwitchToCompletedMode();
                     return;

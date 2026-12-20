@@ -60,8 +60,6 @@ namespace HyperFetch
 
             options.ProxyUrl = config.ProxyUrl ?? "";
             options.ProxyForAllRequests = config.ProxyForAllRequests;
-            options.AccountToken = config.GofileToken ?? "";
-            if (!string.IsNullOrWhiteSpace(config.GofileWtSalt)) options.WtSalt = config.GofileWtSalt.Trim();
             return options;
         }
 
@@ -146,7 +144,7 @@ namespace HyperFetch
         public static string ApiBase = "https://api.gofile.io";
 
         /// <summary>Salt read out of the live wt.obf.js bundle. Rotating it is Gofile's change,
-        /// not a bug here; AppConfig.GofileWtSalt overrides it without a rebuild.</summary>
+        /// not a bug here.</summary>
         public const string DefaultWtSalt = "12af056dacea0b";
 
         public const string DefaultLanguage = "en-US";

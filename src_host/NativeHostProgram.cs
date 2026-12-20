@@ -8,8 +8,8 @@ using System.Threading;
 using System.Web.Script.Serialization;
 
 [assembly: System.Reflection.AssemblyProduct("Hyperfetch Native Host")]
-[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.3.0")]
 
 namespace HyperFetchHost
 {
@@ -61,7 +61,7 @@ namespace HyperFetchHost
                                 ok = true,
                                 type = "pong",
                                 host = "HyperFetchHost.exe",
-                                version = "1.3.1",
+                                version = "1.3.3",
                                 port = port,
                                 token = tok,
                                 daemonAlive = IsDaemonAlive()

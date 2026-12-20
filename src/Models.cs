@@ -7,8 +7,8 @@ using System.Web.Script.Serialization;
 using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyProduct("Hyperfetch")]
-[assembly: System.Reflection.AssemblyVersion("1.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.3.3.0")]
 
 namespace HyperFetch
 {
@@ -597,15 +597,10 @@ namespace HyperFetch
     public static class AppConstants
     {
         public const string AppName = "Hyperfetch";
-        public const string Version = "1.3.1";
+        public const string Version = "1.3.3";
         public const int DefaultPort = 10014;
         public const int DefaultConnections = 8;
         public const string ShowWindowEventName = "Local\\HyperFetch_ShowWindow_Event";
-
-        public static readonly int[] SpeedPresetsKbps = new int[]
-        {
-            0, 512, 1024, 2048, 5120, 10240
-        };
 
         public static readonly string[] QueueCategories = new string[]
         {
@@ -937,9 +932,17 @@ namespace HyperFetch
         }
 
         /// <summary>
-        /// Parses user input for Custom Speed Limit dialog into KB/s (0 = Unlimited, -1 = invalid).
+        /// Parses user input for Speed Limit into KB/s (0 = Unlimited, -1 = invalid).
         /// </summary>
         public static int ParseSpeedLimitKbps(string rawText, bool isMbUnit)
+        {
+            return ParseSpeedLimitKbps(rawText, isMbUnit ? 1 : 0);
+        }
+
+        /// <summary>
+        /// Parses user input for Speed Limit into KB/s (unitMode: 0=KB/s, 1=MB/s, 2=Mbps).
+        /// </summary>
+        public static int ParseSpeedLimitKbps(string rawText, int unitMode)
         {
             string s = (rawText ?? "").Trim();
             if (s.Length == 0) return -1;
@@ -954,10 +957,27 @@ namespace HyperFetch
                 return -1;
             if (parsed == 0)
                 return 0;
-            double kbpsDouble = isMbUnit ? parsed * 1024.0 : parsed;
+            double kbpsDouble;
+            if (unitMode == 1)
+                kbpsDouble = parsed * 1024.0;
+            else if (unitMode == 2)
+                kbpsDouble = (parsed * 1000000.0) / 8.0 / 1024.0;
+            else
+                kbpsDouble = parsed;
             if (kbpsDouble > 1000000.0) kbpsDouble = 1000000.0;
             int kbps = (int)Math.Round(kbpsDouble);
             return Math.Max(1, Math.Min(1000000, kbps));
+        }
+
+        public static string FormatSpeedConversionHint(int kbps)
+        {
+            if (kbps < 0) return "Enter a valid number in Mbps (0 = Unlimited).";
+            if (kbps == 0) return "Unlimited (no max cap).";
+            double mbps = Math.Round(((double)kbps * 1024.0 * 8.0) / 1000000.0, 2);
+            return string.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "Max cap: {0:0.##} Mbps  (0 = Unlimited)",
+                mbps);
         }
     }
 
@@ -972,6 +992,7 @@ namespace HyperFetch
         public string CapturedExtensions { get; set; }
         public string ExcludedHosts { get; set; }
         public int SpeedLimitKbps { get; set; }
+        public string SpeedLimitUnit { get; set; }
         public string ThemeMode { get; set; }
         public bool AskBeforeCapture { get; set; }
 
@@ -982,14 +1003,6 @@ namespace HyperFetch
 
         /// <summary>Send every request through ProxyUrl instead of only Gofile API calls.</summary>
         public bool ProxyForAllRequests { get; set; }
-
-        /// <summary>Optional Gofile account token; a premium token also lifts the guest rate
-        /// limit on content listings. Empty means "create and reuse a guest account".</summary>
-        public string GofileToken { get; set; }
-
-        /// <summary>Salt embedded in gofile.io's wt.obf.js, used to compute the X-Website-Token.
-        /// Set a new value when Gofile rotates it (the symptom is error-notPremium).</summary>
-        public string GofileWtSalt { get; set; }
 
         public int MaxConcurrentDownloads { get; set; }
         public bool UseTempPartFile { get; set; }
@@ -1023,11 +1036,10 @@ namespace HyperFetch
             CapturedExtensions = "00* 3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 DAT DMG DOC DOCX EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT PPTX QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WMA WMV Z ZIP ZST";
             ExcludedHosts = "web.telegram.org webk.telegram.org webz.telegram.org web.whatsapp.com";
             SpeedLimitKbps = 0;
+            SpeedLimitUnit = "Mbps";
             ThemeMode = "Dark";
             ProxyUrl = "";
             ProxyForAllRequests = false;
-            GofileToken = "";
-            GofileWtSalt = Gofile.DefaultWtSalt;
             MaxConcurrentDownloads = 3;
             UseTempPartFile = true;
             BridgeAuthToken = "";
@@ -1202,22 +1214,21 @@ namespace HyperFetch
         public static string FormatSpeed(double bps)
         {
             if (bps <= 0.1) return "-";
-            return FormatBytes((long)bps) + "/s";
+            double mbps = (bps * 8.0) / 1000000.0;
+            return string.Format("{0:0.00} Mbps", mbps);
         }
 
-        public static string FormatSpeedLimitShort(int kbps)
+        public static string FormatSpeedLimitMbpsValue(int kbps)
+        {
+            if (kbps <= 0) return "0";
+            double mbps = Math.Round(((double)kbps * 1024.0 * 8.0) / 1000000.0, 2);
+            return mbps.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        public static string FormatSpeedLimitMbps(int kbps)
         {
             if (kbps <= 0) return "Unlimited";
-            if (kbps >= 1024 && kbps % 1024 == 0)
-                return (kbps / 1024) + " MB/s";
-            if (kbps >= 1024)
-                return string.Format("{0:0.0} MB/s", kbps / 1024.0);
-            return kbps + " KB/s";
-        }
-
-        public static string FormatSpeedButtonLabel(int kbps)
-        {
-            return kbps <= 0 ? "Speed: Unlimited" : ("Speed: " + FormatSpeedLimitShort(kbps));
+            return FormatSpeedLimitMbpsValue(kbps) + " Mbps";
         }
 
         public static string FormatEta(long remainingBytes, double speedBps)
@@ -1335,8 +1346,14 @@ namespace HyperFetch
                     }
 
                     if (File.Exists(targetPath))
-                        File.Delete(targetPath);
-                    File.Move(tmp, targetPath);
+                    {
+                        string bakPath = targetPath + ".bak";
+                        File.Replace(tmp, targetPath, bakPath, true);
+                    }
+                    else
+                    {
+                        File.Move(tmp, targetPath);
+                    }
                     return true;
                 }
                 catch
@@ -1359,61 +1376,136 @@ namespace HyperFetch
             return FormatUtils.ToHex(buf);
         }
 
-        public static AppConfig LoadConfig()
+        private static bool TryLoadJsonWithBackup<T>(string primaryPath, out T result, out string rawJson, out bool recoveredFromBackup, out bool existedOnDisk) where T : class
         {
-            lock (SyncRoot)
+            result = null;
+            rawJson = null;
+            recoveredFromBackup = false;
+            existedOnDisk = File.Exists(primaryPath);
+
+            if (existedOnDisk)
             {
-                bool existedOnDisk = false;
                 try
                 {
-                    if (File.Exists(ConfigFilePath))
+                    string json = File.ReadAllText(primaryPath);
+                    if (!string.IsNullOrWhiteSpace(json))
                     {
-                        existedOnDisk = true;
-                        string json = File.ReadAllText(ConfigFilePath);
-                        AppConfig cfg = CreateSerializer().Deserialize<AppConfig>(json);
-                        if (cfg != null)
+                        T parsed = CreateSerializer().Deserialize<T>(json);
+                        if (parsed != null)
                         {
-                            bool dirty = false;
-                            cfg.DefaultConnections = cfg.DefaultConnections <= 0
-                                ? AppConstants.DefaultConnections
-                                : Math.Max(1, Math.Min(32, cfg.DefaultConnections));
-                            cfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads <= 0
-                                ? 3
-                                : Math.Max(1, Math.Min(16, cfg.MaxConcurrentDownloads));
-                            if (cfg.ServerPort <= 0 || cfg.ServerPort > 65535)
-                            {
-                                cfg.ServerPort = AppConstants.DefaultPort;
-                                dirty = true;
-                            }
-                            if (json.IndexOf("\"UseTempPartFile\"", StringComparison.OrdinalIgnoreCase) < 0)
-                            {
-                                cfg.UseTempPartFile = true;
-                                dirty = true;
-                            }
-                            if (string.IsNullOrWhiteSpace(cfg.BridgeAuthToken))
-                            {
-                                cfg.BridgeAuthToken = GenerateRandomToken();
-                                dirty = true;
-                            }
-                            if (cfg.HostRules == null) cfg.HostRules = new List<HostRule>();
-                            if (cfg.CategoryFolders == null)
-                                cfg.CategoryFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                            else
-                                cfg.CategoryFolders = new Dictionary<string, string>(cfg.CategoryFolders, StringComparer.OrdinalIgnoreCase);
-                            if (cfg.CategoryExtensions == null)
-                                cfg.CategoryExtensions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                            else
-                                cfg.CategoryExtensions = new Dictionary<string, string>(cfg.CategoryExtensions, StringComparer.OrdinalIgnoreCase);
-                            if (string.IsNullOrWhiteSpace(cfg.PostQueueAction)) cfg.PostQueueAction = "None";
-                            cfg.ScheduleStartHour = Math.Max(0, Math.Min(23, cfg.ScheduleStartHour));
-                            cfg.ScheduleEndHour = Math.Max(0, Math.Min(23, cfg.ScheduleEndHour));
-                            if (cfg.ScheduleSpeedLimitKbps < 0) cfg.ScheduleSpeedLimitKbps = 0;
-                            if (dirty) SaveConfig(cfg);
-                            return cfg;
+                            result = parsed;
+                            rawJson = json;
+                            return true;
                         }
                     }
                 }
                 catch { }
+            }
+
+            string bakPath = primaryPath + ".bak";
+            if (File.Exists(bakPath))
+            {
+                try
+                {
+                    string bakJson = File.ReadAllText(bakPath);
+                    if (!string.IsNullOrWhiteSpace(bakJson))
+                    {
+                        T parsedBak = CreateSerializer().Deserialize<T>(bakJson);
+                        if (parsedBak != null)
+                        {
+                            result = parsedBak;
+                            rawJson = bakJson;
+                            recoveredFromBackup = true;
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            string tmpPath = primaryPath + ".tmp";
+            if (File.Exists(tmpPath))
+            {
+                try
+                {
+                    string tmpJson = File.ReadAllText(tmpPath);
+                    if (!string.IsNullOrWhiteSpace(tmpJson))
+                    {
+                        T parsedTmp = CreateSerializer().Deserialize<T>(tmpJson);
+                        if (parsedTmp != null)
+                        {
+                            result = parsedTmp;
+                            rawJson = tmpJson;
+                            recoveredFromBackup = true;
+                            return true;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            return false;
+        }
+
+        public static AppConfig LoadConfig()
+        {
+            lock (SyncRoot)
+            {
+                AppConfig cfg;
+                string json;
+                bool recoveredFromBackup;
+                bool existedOnDisk;
+                if (TryLoadJsonWithBackup<AppConfig>(ConfigFilePath, out cfg, out json, out recoveredFromBackup, out existedOnDisk) && cfg != null)
+                {
+                    bool dirty = recoveredFromBackup;
+                    cfg.DefaultConnections = cfg.DefaultConnections <= 0
+                        ? AppConstants.DefaultConnections
+                        : Math.Max(1, Math.Min(32, cfg.DefaultConnections));
+                    cfg.MaxConcurrentDownloads = cfg.MaxConcurrentDownloads <= 0
+                        ? 3
+                        : Math.Max(1, Math.Min(16, cfg.MaxConcurrentDownloads));
+                    if (cfg.ServerPort <= 0 || cfg.ServerPort > 65535)
+                    {
+                        cfg.ServerPort = AppConstants.DefaultPort;
+                        dirty = true;
+                    }
+                    if (json.IndexOf("\"UseTempPartFile\"", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        cfg.UseTempPartFile = true;
+                        dirty = true;
+                    }
+                    if (string.IsNullOrWhiteSpace(cfg.BridgeAuthToken))
+                    {
+                        cfg.BridgeAuthToken = GenerateRandomToken();
+                        dirty = true;
+                    }
+                    if (cfg.HostRules == null) cfg.HostRules = new List<HostRule>();
+                    if (cfg.CategoryFolders == null)
+                        cfg.CategoryFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    else
+                        cfg.CategoryFolders = new Dictionary<string, string>(cfg.CategoryFolders, StringComparer.OrdinalIgnoreCase);
+                    if (cfg.CategoryExtensions == null)
+                        cfg.CategoryExtensions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    else
+                        cfg.CategoryExtensions = new Dictionary<string, string>(cfg.CategoryExtensions, StringComparer.OrdinalIgnoreCase);
+                    if (string.IsNullOrWhiteSpace(cfg.PostQueueAction)) cfg.PostQueueAction = "None";
+                    cfg.ScheduleStartHour = Math.Max(0, Math.Min(23, cfg.ScheduleStartHour));
+                    cfg.ScheduleEndHour = Math.Max(0, Math.Min(23, cfg.ScheduleEndHour));
+                    if (cfg.SpeedLimitKbps < 0) cfg.SpeedLimitKbps = 0;
+                    if (!string.IsNullOrWhiteSpace(cfg.ProxyUrl) && !cfg.ProxyForAllRequests)
+                    {
+                        cfg.ProxyForAllRequests = true;
+                        dirty = true;
+                    }
+                    if (cfg.SpeedLimitUnit != "Mbps")
+                    {
+                        cfg.SpeedLimitUnit = "Mbps";
+                        dirty = true;
+                    }
+                    if (cfg.ScheduleSpeedLimitKbps < 0) cfg.ScheduleSpeedLimitKbps = 0;
+                    if (dirty) SaveConfig(cfg);
+                    return cfg;
+                }
 
                 if (existedOnDisk)
                 {
@@ -1528,47 +1620,46 @@ namespace HyperFetch
         {
             lock (SyncRoot)
             {
-                try
+                List<DownloadItem> rawList;
+                string json;
+                bool recoveredFromBackup;
+                bool existedOnDisk;
+                if (TryLoadJsonWithBackup<List<DownloadItem>>(DownloadsFilePath, out rawList, out json, out recoveredFromBackup, out existedOnDisk) && rawList != null)
                 {
-                    if (File.Exists(DownloadsFilePath))
+                    List<DownloadItem> list = new List<DownloadItem>(rawList.Count);
+                    for (int i = 0; i < rawList.Count; i++)
                     {
-                        string json = File.ReadAllText(DownloadsFilePath);
-                        List<DownloadItem> rawList = CreateSerializer().Deserialize<List<DownloadItem>>(json);
-                        if (rawList != null)
-                        {
-                            List<DownloadItem> list = new List<DownloadItem>(rawList.Count);
-                            for (int i = 0; i < rawList.Count; i++)
-                            {
-                                DownloadItem item = rawList[i];
-                                if (item == null) continue;
-                                NormalizeDeserializedItem(item);
-                                TryHydrateFromSidecarMeta(item);
+                        DownloadItem item = rawList[i];
+                        if (item == null) continue;
+                        NormalizeDeserializedItem(item);
+                        TryHydrateFromSidecarMeta(item);
 
-                                if (item.Status == DownloadStatus.Downloading ||
-                                    item.Status == DownloadStatus.Connecting ||
-                                    item.Status == DownloadStatus.Verifying)
-                                {
-                                    item.Status = DownloadStatus.Paused;
-                                }
-                                item.SpeedBps = 0;
-                                if (item.Segments != null)
-                                {
-                                    for (int s = 0; s < item.Segments.Count; s++)
-                                    {
-                                        SegmentState seg = item.Segments[s];
-                                        if (seg == null) continue;
-                                        if (seg.Status == SegmentStatus.Receiving || seg.Status == SegmentStatus.Connecting)
-                                            seg.Status = SegmentStatus.Paused;
-                                        seg.SpeedBps = 0;
-                                    }
-                                }
-                                list.Add(item);
-                            }
-                            return list;
+                        if (item.Status == DownloadStatus.Downloading ||
+                            item.Status == DownloadStatus.Connecting ||
+                            item.Status == DownloadStatus.Verifying)
+                        {
+                            item.Status = DownloadStatus.Paused;
                         }
+                        item.SpeedBps = 0;
+                        if (item.Segments != null)
+                        {
+                            for (int s = 0; s < item.Segments.Count; s++)
+                            {
+                                SegmentState seg = item.Segments[s];
+                                if (seg == null) continue;
+                                if (seg.Status == SegmentStatus.Receiving || seg.Status == SegmentStatus.Connecting)
+                                    seg.Status = SegmentStatus.Paused;
+                                seg.SpeedBps = 0;
+                            }
+                        }
+                        list.Add(item);
                     }
+                    if (recoveredFromBackup)
+                    {
+                        try { WriteTextAtomic(DownloadsFilePath, json); } catch { }
+                    }
+                    return list;
                 }
-                catch { }
                 return new List<DownloadItem>();
             }
         }

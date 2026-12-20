@@ -1023,11 +1023,12 @@ namespace HyperFetch
         <div id=""hdrStats"" class=""stats-pill"">Connecting...</div>
         <select id=""selSpeed"" class=""ctrl-sel"" onchange=""sendAct('global','limit:' + this.value)"">
           <option value=""0"">Speed: Unlimited</option>
-          <option value=""512"">Limit: 512 KB/s</option>
-          <option value=""1024"">Limit: 1 MB/s</option>
-          <option value=""2048"">Limit: 2 MB/s</option>
-          <option value=""5120"">Limit: 5 MB/s</option>
-          <option value=""10240"">Limit: 10 MB/s</option>
+          <option value=""122"">Limit: 1 Mbps</option>
+          <option value=""610"">Limit: 5 Mbps</option>
+          <option value=""1221"">Limit: 10 Mbps</option>
+          <option value=""3052"">Limit: 25 Mbps</option>
+          <option value=""6104"">Limit: 50 Mbps</option>
+          <option value=""12207"">Limit: 100 Mbps</option>
         </select>
         <button class=""sec"" id=""btnTheme"" onclick=""toggleWebTheme()"">Theme: Dark</button>
       </div>
@@ -1162,9 +1163,8 @@ function applyStatusPayload(d) {
         selSpeed.appendChild(customOpt);
       }
       customOpt.value = valStr;
-      customOpt.textContent = d.speedLimitKbps >= 1024
-        ? ('Custom: ' + (d.speedLimitKbps / 1024).toFixed(1) + ' MB/s')
-        : ('Custom: ' + d.speedLimitKbps + ' KB/s');
+      const mbpsVal = ((d.speedLimitKbps * 1024 * 8) / 1000000).toFixed(2).replace(/\.?0+$/, '');
+      customOpt.textContent = 'Custom: ' + mbpsVal + ' Mbps';
     } else if (customOpt && customOpt.value !== valStr) {
       customOpt.remove();
     }
@@ -1194,7 +1194,7 @@ function applyStatusPayload(d) {
     const paused = it.Status === 'Paused';
     const stClass = done ? 'done' : (verifying ? 'verifying' : (active ? 'active' : (paused ? 'paused' : (it.Status === 'Error' ? 'error' : ''))));
     const stLabel = verifying ? 'Verifying...' : (it.Status || '');
-    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 1 ? fmtBytes(it.SpeedBps) + '/s' : '-');
+    const speedLabel = verifying ? 'Checking...' : (it.SpeedBps > 0.1 ? (((Number(it.SpeedBps) * 8) / 1000000).toFixed(2) + ' Mbps') : '-');
     const toggleDisabled = (verifying || done) ? 'disabled' : '';
     const toggleLabel = (it.Status === 'Downloading' || it.Status === 'Connecting' || verifying) ? 'Pause' : 'Resume';
     const segs = it.Segments || [];

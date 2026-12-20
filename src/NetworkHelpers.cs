@@ -19,12 +19,23 @@ namespace HyperFetch
         private readonly object _sync = new object();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private long _limitBytesPerSec;
-        private double _availableTokens;
-        private double _lastTickSeconds;
+        private double _nextAllowedSec;
+        private int _generation;
 
         public int LimitKbps
         {
             get { return (int)(Interlocked.Read(ref _limitBytesPerSec) / 1024L); }
+        }
+
+        public int GetRecommendedReadSize(int maxBufferSize)
+        {
+            if (maxBufferSize <= 1024) return maxBufferSize;
+            long rate = Interlocked.Read(ref _limitBytesPerSec);
+            if (rate <= 0) return maxBufferSize;
+            long cap = rate / 16L;
+            if (cap < 1024L) cap = 1024L;
+            if (cap >= maxBufferSize) return maxBufferSize;
+            return (int)cap;
         }
 
         public void SetLimitKbps(int kbps)
@@ -32,67 +43,136 @@ namespace HyperFetch
             lock (_sync)
             {
                 long bps = kbps > 0 ? (long)kbps * 1024L : 0L;
+                long prev = Interlocked.Read(ref _limitBytesPerSec);
+                if (prev == bps) return;
+
                 Interlocked.Exchange(ref _limitBytesPerSec, bps);
-                _availableTokens = bps > 0 ? Math.Min(_availableTokens, (double)bps * 0.25) : 0.0;
-                _lastTickSeconds = _clock.Elapsed.TotalSeconds;
+                _generation++;
+                double now = _clock.Elapsed.TotalSeconds;
+                // Keep zero free burst when changing to a tighter limit so caps take effect immediately.
+                _nextAllowedSec = now;
+                Monitor.PulseAll(_sync);
             }
         }
 
         public void Throttle(int bytesCount, CancellationToken token)
         {
-            if (bytesCount <= 0) return;
-            long rate = Interlocked.Read(ref _limitBytesPerSec);
-            if (rate <= 0) return;
-
             int remaining = bytesCount;
             while (remaining > 0 && !token.IsCancellationRequested)
             {
-                rate = Interlocked.Read(ref _limitBytesPerSec);
-                if (rate <= 0) return;
+                int granted = ThrottleSome(remaining, token);
+                if (granted <= 0) break;
+                remaining -= granted;
+            }
+        }
 
-                int sleepMs = 0;
-                lock (_sync)
+        /// <summary>
+        /// Throttles at most one pacing slice under the current limit and returns how many
+        /// bytes were granted, so callers immediately flush small chunks and react cleanly
+        /// when the speed cap drops mid-transfer across many workers.
+        /// </summary>
+        public int ThrottleSome(int maxBytes, CancellationToken token)
+        {
+            int gen;
+            return ThrottleSome(maxBytes, token, out gen);
+        }
+
+        public int ThrottleSome(int maxBytes, CancellationToken token, out int reservationGen)
+        {
+            reservationGen = -1;
+            if (maxBytes <= 0 || token.IsCancellationRequested) return 0;
+            if (Interlocked.Read(ref _limitBytesPerSec) <= 0) return maxBytes;
+
+            CancellationTokenRegistration reg = default(CancellationTokenRegistration);
+            if (token.CanBeCanceled)
+            {
+                reg = token.Register(() =>
                 {
-                    double now = _clock.Elapsed.TotalSeconds;
-                    double elapsed = Math.Max(0.0, now - _lastTickSeconds);
-                    _lastTickSeconds = now;
-
-                    double maxBurst = Math.Max(1024.0, (double)rate * 0.25);
-                    _availableTokens = Math.Min(maxBurst, _availableTokens + elapsed * rate);
-
-                    int want = Math.Min(remaining, 16384);
-                    if (_availableTokens >= 1.0)
+                    lock (_sync)
                     {
-                        int grant = (int)Math.Min((double)want, Math.Floor(_availableTokens));
-                        if (grant > 0)
+                        Monitor.PulseAll(_sync);
+                    }
+                });
+            }
+
+            try
+            {
+                bool hasReservation = false;
+                double reservedSendAt = 0.0;
+                int reservedBytes = 0;
+                int reservedGen = 0;
+
+                while (!token.IsCancellationRequested)
+                {
+                    lock (_sync)
+                    {
+                        long rate = Interlocked.Read(ref _limitBytesPerSec);
+                        if (rate <= 0)
                         {
-                            _availableTokens -= grant;
-                            remaining -= grant;
+                            reservationGen = -1;
+                            return maxBytes;
                         }
-                    }
 
-                    if (remaining > 0)
-                    {
-                        int nextChunk = Math.Min(remaining, 16384);
-                        double deficit = Math.Max(1.0, nextChunk - _availableTokens);
-                        sleepMs = (int)Math.Ceiling((deficit / (double)rate) * 1000.0);
-                        if (sleepMs < 5) sleepMs = 5;
-                        if (sleepMs > 250) sleepMs = 250;
+                        if (hasReservation && reservedGen != _generation)
+                        {
+                            hasReservation = false;
+                        }
+
+                        double now = _clock.Elapsed.TotalSeconds;
+                        if (!hasReservation)
+                        {
+                            double maxBurstBytes = Math.Max(4096.0, Math.Min(4.0 * 1024.0 * 1024.0, (double)rate * 0.04));
+                            double earliest = now - (maxBurstBytes / (double)rate);
+                            if (_nextAllowedSec < earliest)
+                                _nextAllowedSec = earliest;
+
+                            int maxSlice = (int)Math.Max(1024L, Math.Min(65536L, rate / 16L));
+                            int slice = Math.Min(maxBytes, maxSlice);
+
+                            double endAt = _nextAllowedSec + ((double)slice / (double)rate);
+                            _nextAllowedSec = endAt;
+                            reservedSendAt = endAt;
+                            reservedBytes = slice;
+                            reservedGen = _generation;
+                            hasReservation = true;
+                        }
+
+                        double waitSec = reservedSendAt - now;
+                        if (waitSec < 0.008)
+                        {
+                            reservationGen = reservedGen;
+                            return reservedBytes;
+                        }
+
+                        int waitMs = (int)Math.Ceiling(waitSec * 1000.0);
+                        if (waitMs < 1) waitMs = 1;
+                        if (waitMs > 5000) waitMs = 5000;
+                        Monitor.Wait(_sync, waitMs);
                     }
                 }
+                return 0;
+            }
+            finally
+            {
+                reg.Dispose();
+            }
+        }
 
-                if (sleepMs > 0)
-                {
-                    try
-                    {
-                        if (token.WaitHandle.WaitOne(sleepMs))
-                            break;
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        break;
-                    }
-                }
+        public void RefundBytes(int unusedBytes, int reservationGen)
+        {
+            if (unusedBytes <= 0 || reservationGen < 0) return;
+            lock (_sync)
+            {
+                if (reservationGen != _generation) return;
+                long rate = Interlocked.Read(ref _limitBytesPerSec);
+                if (rate <= 0) return;
+                double now = _clock.Elapsed.TotalSeconds;
+                double maxBurstBytes = Math.Max(4096.0, Math.Min(4.0 * 1024.0 * 1024.0, (double)rate * 0.04));
+                double earliest = now - (maxBurstBytes / (double)rate);
+                _nextAllowedSec -= (double)unusedBytes / (double)rate;
+                if (_nextAllowedSec < earliest)
+                    _nextAllowedSec = earliest;
+                Monitor.PulseAll(_sync);
             }
         }
     }
@@ -582,6 +662,57 @@ namespace HyperFetch
             string s = proxyUrl.Trim();
             return s.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase) ||
                    s.StartsWith("socks5h://", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool TryValidateProxyUrl(string proxyUrl, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(proxyUrl)) return true;
+
+            string trimmed = proxyUrl.Trim();
+            if (IsSocks5ProxyUrl(trimmed))
+            {
+                Uri uri;
+                if (!Uri.TryCreate(trimmed, UriKind.Absolute, out uri) || string.IsNullOrWhiteSpace(uri.Host))
+                {
+                    error = "Invalid SOCKS5 proxy. Use socks5://host:port or socks5://user:pass@host:port";
+                    return false;
+                }
+                if (uri.Port < -1 || uri.Port == 0 || uri.Port > 65535)
+                {
+                    error = "Proxy port must be between 1 and 65535.";
+                    return false;
+                }
+                return true;
+            }
+
+            try
+            {
+                string withScheme = trimmed.Contains("://") ? trimmed : ("http://" + trimmed);
+                Uri uri;
+                if (!Uri.TryCreate(withScheme, UriKind.Absolute, out uri) || string.IsNullOrWhiteSpace(uri.Host))
+                {
+                    error = "Invalid proxy URL. Use http://host:port or socks5://user:pass@host:port";
+                    return false;
+                }
+                if (uri.Port < -1 || uri.Port == 0 || uri.Port > 65535)
+                {
+                    error = "Proxy port must be between 1 and 65535.";
+                    return false;
+                }
+                IWebProxy built = Gofile.BuildProxy(trimmed);
+                if (built == null)
+                {
+                    error = "Invalid proxy URL. Use http://host:port or socks5://user:pass@host:port";
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         public static IWebProxy BuildAnyProxy(string proxyUrl)

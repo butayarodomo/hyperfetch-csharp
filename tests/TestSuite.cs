@@ -520,6 +520,10 @@ namespace HyperFetchTests
             if (t43Err != null) { Console.WriteLine("[FAIL] Test 43 hardening & bugfix regressions: " + t43Err); return 1; }
             Console.WriteLine("[PASS] Test 43 Multi-worker limiter, SanitizeFileName, SemVer/Batch bounds, API Host/Origin & HLS pause/resume verified");
 
+            string t44Err = RunSpeedLimiterAndDownloadSettingsRegressionTest();
+            if (t44Err != null) { Console.WriteLine("[FAIL] Test 44 speed limiter & download settings regressions: " + t44Err); return 1; }
+            Console.WriteLine("[PASS] Test 44 High/low/multi-worker limiter, scheduler min-cap, proxy validator, dashboard cleanup & download window Settings tab verified");
+
             serverRunning = false;
             try { rangeServer.Stop(); } catch { }
             Console.WriteLine("=== ALL TESTS PASSED ===");
@@ -6127,6 +6131,379 @@ namespace HyperFetchTests
                 try { Directory.Delete(tmpHlsDir, true); } catch { }
             }
 
+            return null;
+        }
+
+        private static string RunSpeedLimiterAndDownloadSettingsRegressionTest()
+        {
+            // 1) High-speed limiter must NOT be artificially capped at ~10 MB/s (previously hit 20% at 50 MB/s!)
+            PerItemSpeedLimiter hiLim = new PerItemSpeedLimiter();
+            hiLim.SetLimitKbps(51200); // 50 MB/s
+            hiLim.Throttle(51200 * 256, CancellationToken.None); // warm/drain burst window
+            long hiTotal = 0;
+            Stopwatch hiSw = Stopwatch.StartNew();
+            using (CancellationTokenSource hiCts = new CancellationTokenSource())
+            {
+                Task[] hiWorkers = new Task[4];
+                for (int w = 0; w < hiWorkers.Length; w++)
+                {
+                    hiWorkers[w] = Task.Run(() =>
+                    {
+                        while (!hiCts.Token.IsCancellationRequested)
+                        {
+                            int c = hiLim.GetRecommendedReadSize(81920);
+                            hiLim.Throttle(c, hiCts.Token);
+                            if (!hiCts.Token.IsCancellationRequested)
+                                Interlocked.Add(ref hiTotal, c);
+                        }
+                    });
+                }
+                Thread.Sleep(1000);
+                hiCts.Cancel();
+                Task.WaitAll(hiWorkers);
+            }
+            hiSw.Stop();
+            double hiKbps = (hiTotal / 1024.0) / Math.Max(0.1, hiSw.Elapsed.TotalSeconds);
+            if (hiKbps < 35000.0 || hiKbps > 62000.0)
+                return string.Format("51200 KB/s limiter out of range: got {0:F1} KB/s", hiKbps);
+
+            // 2) Multi-worker 256 KB/s accuracy (previously starved down to ~105 KB/s!)
+            PerItemSpeedLimiter lowMulti = new PerItemSpeedLimiter();
+            lowMulti.SetLimitKbps(256);
+            lowMulti.Throttle(64 * 1024, CancellationToken.None);
+            long lmTotal = 0;
+            Stopwatch lmSw = Stopwatch.StartNew();
+            using (CancellationTokenSource lmCts = new CancellationTokenSource())
+            {
+                Task[] lmWorkers = new Task[8];
+                for (int w = 0; w < lmWorkers.Length; w++)
+                {
+                    lmWorkers[w] = Task.Run(() =>
+                    {
+                        while (!lmCts.Token.IsCancellationRequested)
+                        {
+                            int c = lowMulti.GetRecommendedReadSize(81920);
+                            lowMulti.Throttle(c, lmCts.Token);
+                            if (!lmCts.Token.IsCancellationRequested)
+                                Interlocked.Add(ref lmTotal, c);
+                        }
+                    });
+                }
+                Thread.Sleep(1200);
+                lmCts.Cancel();
+                Task.WaitAll(lmWorkers);
+            }
+            lmSw.Stop();
+            double lmKbps = (lmTotal / 1024.0) / Math.Max(0.1, lmSw.Elapsed.TotalSeconds);
+            if (lmKbps < 200.0 || lmKbps > 310.0)
+                return string.Format("256 KB/s 8-worker limiter out of range: got {0:F1} KB/s", lmKbps);
+
+            // 3) Dynamic limit raise (16 KB/s -> 0 Unlimited) wakes waiting worker immediately
+            PerItemSpeedLimiter dynLim = new PerItemSpeedLimiter();
+            dynLim.SetLimitKbps(16);
+            dynLim.Throttle(16 * 1024, CancellationToken.None);
+            Task dynTask = Task.Run(() => dynLim.Throttle(64 * 1024, CancellationToken.None));
+            Thread.Sleep(120);
+            Stopwatch wakeSw = Stopwatch.StartNew();
+            dynLim.SetLimitKbps(0);
+            if (!dynTask.Wait(500))
+                return "Dynamic speed limit change 16 KB/s -> Unlimited failed to wake waiting worker";
+            wakeSw.Stop();
+            if (wakeSw.ElapsedMilliseconds > 150)
+                return "Dynamic speed limit wakeup too slow: " + wakeSw.ElapsedMilliseconds + "ms";
+
+            // 4) DownloadScheduler respects tighter manual SpeedLimitKbps inside scheduled window
+            AppConfig schedCfg = new AppConfig
+            {
+                SchedulerEnabled = true,
+                ScheduleStartHour = 0,
+                ScheduleEndHour = 23,
+                SpeedLimitKbps = 512,
+                ScheduleSpeedLimitKbps = 2048
+            };
+            bool allowS;
+            int effS;
+            DownloadScheduler.Evaluate(schedCfg, new DateTime(2026, 1, 1, 12, 0, 0), out allowS, out effS);
+            if (!allowS || effS != 512)
+                return "Scheduler overrode tighter manual speed limit: expected 512, got " + effS;
+
+            schedCfg.SpeedLimitKbps = 4096;
+            DownloadScheduler.Evaluate(schedCfg, new DateTime(2026, 1, 1, 12, 0, 0), out allowS, out effS);
+            if (!allowS || effS != 2048)
+                return "Scheduler did not apply tighter window speed limit: expected 2048, got " + effS;
+
+            // 5) Proxy URL validation
+            string pErr;
+            if (!NetworkProxyHelper.TryValidateProxyUrl("", out pErr)) return "Empty proxy should be valid";
+            if (!NetworkProxyHelper.TryValidateProxyUrl("http://user:pass@127.0.0.1:8080", out pErr)) return "Valid http proxy rejected: " + pErr;
+            if (!NetworkProxyHelper.TryValidateProxyUrl("socks5://127.0.0.1:1080", out pErr)) return "Valid socks5 proxy rejected: " + pErr;
+            if (!NetworkProxyHelper.TryValidateProxyUrl("127.0.0.1:8888", out pErr)) return "Scheme-less proxy rejected: " + pErr;
+            if (NetworkProxyHelper.TryValidateProxyUrl("ftp://127.0.0.1:21", out pErr)) return "Invalid ftp proxy should be rejected";
+            if (NetworkProxyHelper.TryValidateProxyUrl("socks5://:1080", out pErr)) return "Hostless socks5 proxy should be rejected";
+
+            // 5b) Mbps unit parsing and conversion hint
+            if (ProbeDisplay.ParseSpeedLimitKbps("50", 2) != 6104)
+                return "50 Mbps parse failed: expected 6104, got " + ProbeDisplay.ParseSpeedLimitKbps("50", 2);
+            if (ProbeDisplay.ParseSpeedLimitKbps("12,5", 2) != 1526)
+                return "12,5 Mbps comma decimal parse failed: got " + ProbeDisplay.ParseSpeedLimitKbps("12,5", 2);
+            if (ProbeDisplay.ParseSpeedLimitKbps("50", 1) != 51200)
+                return "50 MB/s parse failed";
+            if (ProbeDisplay.ParseSpeedLimitKbps("1024", 0) != 1024)
+                return "1024 KB/s parse failed";
+            string conv50 = ProbeDisplay.FormatSpeedConversionHint(6104);
+            if (conv50.IndexOf("Mbps", StringComparison.Ordinal) < 0 || conv50.IndexOf("KB/s", StringComparison.Ordinal) >= 0 || conv50.IndexOf("MB/s", StringComparison.Ordinal) >= 0)
+                return "Speed conversion hint unexpected: " + conv50;
+
+            // 6) MainForm has NO speed limiter pill on dashboard, and DownloadProgressForm has clean Settings tab (no presets, has Mbps)
+            string uiErr = null;
+            Thread uiThread = new Thread(() =>
+            {
+                try
+                {
+                    using (MainForm mf = new MainForm(null, false))
+                    {
+                        mf.StartPosition = FormStartPosition.Manual;
+                        mf.Location = new Point(-3200, 120);
+                        mf.ShowInTaskbar = false;
+                        mf.Show();
+                        Application.DoEvents();
+                        if (HasControlTextStartingWith(mf, "Speed:"))
+                            throw new Exception("MainForm still contains a 'Speed:' limiter control on the dashboard");
+                        mf.ExitApplication();
+                    }
+
+                    AppConfig testCfg = new AppConfig();
+                    int appliedGlobal = -1;
+                    int appliedItemLimit = -1;
+                    int appliedItemConn = -1;
+                    int appliedItemPrio = -99;
+                    bool configSaved = false;
+                    DownloadItem testItem = new DownloadItem
+                    {
+                        FileName = "sample.rar",
+                        Url = "https://example.com/sample.rar",
+                        Status = DownloadStatus.Downloading,
+                        TotalBytes = 1024 * 1024,
+                        DownloadedBytes = 128 * 1024,
+                        SpeedLimitKbps = 51200,
+                        MaxConnections = 8
+                    };
+                    DownloadWindowSettingsContext ctx = new DownloadWindowSettingsContext
+                    {
+                        Config = testCfg,
+                        OnApplyGlobalSpeedLimit = kbps => { appliedGlobal = kbps; testCfg.SpeedLimitKbps = kbps; },
+                        OnApplyItemSettings = (it, lim, conn, prio) =>
+                        {
+                            appliedItemLimit = lim;
+                            appliedItemConn = conn;
+                            appliedItemPrio = prio;
+                            it.SpeedLimitKbps = lim;
+                            it.MaxConnections = conn;
+                            it.Priority = prio;
+                        },
+                        OnConfigSaved = () => { configSaved = true; }
+                    };
+
+                    using (DownloadProgressForm pf = new DownloadProgressForm(testItem, null, null, ctx))
+                    {
+                        pf.StartPosition = FormStartPosition.Manual;
+                        pf.Location = new Point(-3200, 120);
+                        pf.ShowInTaskbar = false;
+                        pf.Show();
+                        Application.DoEvents();
+                        pf.SelectTab(1);
+                        Application.DoEvents();
+                        if (pf.ActiveTabIndex != 1)
+                            throw new Exception("DownloadProgressForm did not switch to Settings tab");
+
+                        if (HasControlTextStartingWith(pf, "This file") || HasControlTextStartingWith(pf, "Gofile API only"))
+                            throw new Exception("Simplified Settings tab should not show 'This file' or proxy scope controls");
+                        if (FindButtonByText(pf, "Unlimited") != null || FindButtonByText(pf, "512 KB/s") != null || FindButtonByText(pf, "1 MB/s") != null)
+                            throw new Exception("Settings tab should not contain speed limiter preset buttons");
+                        if (FindRadioByText(pf, "MB/s") != null || FindRadioByText(pf, "KB/s") != null || FindRadioByText(pf, "Mbps") != null)
+                            throw new Exception("Settings tab should use single Mbps unit without KB/s/MB/s/Mbps radio buttons");
+
+                        TextBox speedBox = FindTextBoxWithText(pf, "0");
+                        if (speedBox == null)
+                            throw new Exception("Settings tab missing speed input box");
+                        speedBox.Text = "50";
+                        Application.DoEvents();
+
+                        RoundedButton btnApply = FindButtonByText(pf, "Apply");
+                        if (btnApply == null)
+                            throw new Exception("Settings tab missing 'Apply' button");
+                        btnApply.PerformClick();
+                        if (!configSaved || appliedGlobal != 6104 || appliedItemConn != 8 || appliedItemLimit != 0 || appliedItemPrio != 0)
+                            throw new Exception("Settings tab Apply callback mismatch: saved=" + configSaved + " global=" + appliedGlobal + " itemLim=" + appliedItemLimit + " conn=" + appliedItemConn);
+                        if (!string.Equals(testCfg.SpeedLimitUnit, "Mbps", StringComparison.Ordinal))
+                            throw new Exception("Expected SpeedLimitUnit to persist as 'Mbps', got '" + testCfg.SpeedLimitUnit + "'");
+
+                        pf.SelectTab(0);
+                        Application.DoEvents();
+                        if (pf.ActiveTabIndex != 0)
+                            throw new Exception("DownloadProgressForm did not switch back to Info tab");
+                        pf.Close();
+                    }
+
+                    // 7) Reopen DownloadProgressForm with saved config -> must restore exact "50" Mbps
+                    using (DownloadProgressForm pf2 = new DownloadProgressForm(testItem, null, null, ctx))
+                    {
+                        pf2.StartPosition = FormStartPosition.Manual;
+                        pf2.Location = new Point(-3200, 120);
+                        pf2.ShowInTaskbar = false;
+                        pf2.Show();
+                        Application.DoEvents();
+                        pf2.SelectTab(1);
+                        Application.DoEvents();
+                        TextBox box50 = FindTextBoxWithText(pf2, "50");
+                        if (box50 == null)
+                            throw new Exception("Reloaded DownloadProgressForm did not restore '50' Mbps");
+                        pf2.Close();
+                    }
+
+                    // 8) Atomic config persistence + .bak recovery on simulated sudden power-loss corruption
+                    string cfgPath = StorageManager.ConfigFilePath;
+                    string bakPath = cfgPath + ".bak";
+                    string origCfg = File.Exists(cfgPath) ? File.ReadAllText(cfgPath) : null;
+                    string origBak = File.Exists(bakPath) ? File.ReadAllText(bakPath) : null;
+                    try
+                    {
+                        AppConfig persistCfg = new AppConfig
+                        {
+                            SpeedLimitKbps = 6104,
+                            SpeedLimitUnit = "Mbps",
+                            DefaultConnections = 10,
+                            MaxConcurrentDownloads = 6,
+                            ProxyUrl = "socks5://127.0.0.1:1080",
+                            ProxyForAllRequests = true,
+                            UseSystemProxy = false
+                        };
+                        StorageManager.SaveConfig(persistCfg);
+                        persistCfg.MaxConcurrentDownloads = 7;
+                        StorageManager.SaveConfig(persistCfg); // creates .bak holding previous valid config (MaxConcurrent=6)
+                        if (!File.Exists(bakPath))
+                            throw new Exception("Expected config.json.bak to be created by atomic File.Replace");
+
+                        // Verify normal reload after restart
+                        AppConfig loadedNormal = StorageManager.LoadConfig();
+                        if (loadedNormal.SpeedLimitKbps != 6104 || loadedNormal.SpeedLimitUnit != "Mbps" ||
+                            loadedNormal.DefaultConnections != 10 || loadedNormal.MaxConcurrentDownloads != 7 ||
+                            loadedNormal.ProxyUrl != "socks5://127.0.0.1:1080" || !loadedNormal.ProxyForAllRequests)
+                            throw new Exception("Normal LoadConfig did not persist all saved settings");
+
+                        // Corrupt primary config.json as if power died mid-write -> must recover from .bak
+                        File.WriteAllText(cfgPath, "{corrupt_power_loss");
+                        AppConfig recovered = StorageManager.LoadConfig();
+                        if (recovered.SpeedLimitKbps != 6104 || recovered.SpeedLimitUnit != "Mbps" ||
+                            recovered.DefaultConnections != 10 || recovered.ProxyUrl != "socks5://127.0.0.1:1080")
+                            throw new Exception("LoadConfig failed to recover settings from config.json.bak after corruption");
+
+                        // Legacy config with ProxyUrl set and ProxyForAllRequests=false must migrate to true
+                        File.WriteAllText(cfgPath, "{\"ProxyUrl\":\"http://127.0.0.1:8080\",\"ProxyForAllRequests\":false,\"SpeedLimitUnit\":\"\"}");
+                        AppConfig migrated = StorageManager.LoadConfig();
+                        if (!migrated.ProxyForAllRequests || migrated.SpeedLimitUnit != "Mbps")
+                            throw new Exception("LoadConfig did not migrate legacy ProxyForAllRequests or SpeedLimitUnit");
+
+                        // FormatUtils Mbps helpers
+                        if (FormatUtils.FormatSpeedLimitMbps(0) != "Unlimited" ||
+                            FormatUtils.FormatSpeedLimitMbps(6104) != "50 Mbps" ||
+                            FormatUtils.FormatSpeedLimitMbpsValue(610) != "5" ||
+                            FormatUtils.FormatSpeed(0) != "-" ||
+                            FormatUtils.FormatSpeed(6104.0 * 1024.0).IndexOf("Mbps", StringComparison.Ordinal) < 0)
+                            throw new Exception("FormatUtils Mbps formatting mismatch");
+
+                        // RefundBytes prevents double-throttling when a slice is partially unused
+                        PerItemSpeedLimiter refundLim = new PerItemSpeedLimiter();
+                        refundLim.SetLimitKbps(128); // 128 KB/s => 64 KB would take ~500 ms
+                        int rGen;
+                        int granted = refundLim.ThrottleSome(65536, CancellationToken.None, out rGen);
+                        if (granted <= 0 || rGen < 0)
+                            throw new Exception("ThrottleSome did not return a valid reservation for RefundBytes test");
+                        refundLim.RefundBytes(granted, rGen);
+                        Stopwatch refundSw = Stopwatch.StartNew();
+                        int rGen2;
+                        int granted2 = refundLim.ThrottleSome(1024, CancellationToken.None, out rGen2);
+                        refundSw.Stop();
+                        if (granted2 != 1024 || refundSw.ElapsedMilliseconds > 120)
+                            throw new Exception(string.Format("RefundBytes did not release reservation promptly ({0}ms, granted={1})", refundSw.ElapsedMilliseconds, granted2));
+
+                        // OptionsDialog Queue & Schedule tab uses Mbps (no KB/s)
+                        using (OptionsDialog optCheck = new OptionsDialog(new AppConfig()))
+                        {
+                            if (HasControlTextStartingWith(optCheck, "KB/s during active window"))
+                                throw new Exception("OptionsDialog still displays KB/s during active window");
+                        }
+                    }
+                    finally
+                    {
+                        if (origCfg != null) File.WriteAllText(cfgPath, origCfg);
+                        if (origBak != null) File.WriteAllText(bakPath, origBak);
+                        else if (File.Exists(bakPath)) File.Delete(bakPath);
+                        if (File.Exists(cfgPath + ".corrupt")) File.Delete(cfgPath + ".corrupt");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    uiErr = ex.Message;
+                }
+            });
+            uiThread.SetApartmentState(ApartmentState.STA);
+            uiThread.Start();
+            uiThread.Join(15000);
+            return uiErr;
+        }
+
+        private static TextBox FindTextBoxWithText(Control root, string text)
+        {
+            if (root == null) return null;
+            TextBox tb = root as TextBox;
+            if (tb != null && string.Equals(tb.Text, text, StringComparison.Ordinal))
+                return tb;
+            foreach (Control c in root.Controls)
+            {
+                TextBox found = FindTextBoxWithText(c, text);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static RadioButton FindRadioByText(Control root, string text)
+        {
+            if (root == null) return null;
+            RadioButton rb = root as RadioButton;
+            if (rb != null && string.Equals(rb.Text, text, StringComparison.Ordinal))
+                return rb;
+            foreach (Control c in root.Controls)
+            {
+                RadioButton found = FindRadioByText(c, text);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static bool HasControlTextStartingWith(Control root, string prefix)
+        {
+            if (root == null) return false;
+            if (!string.IsNullOrEmpty(root.Text) && root.Text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return true;
+            foreach (Control c in root.Controls)
+            {
+                if (HasControlTextStartingWith(c, prefix)) return true;
+            }
+            return false;
+        }
+
+        private static RoundedButton FindButtonByText(Control root, string text)
+        {
+            if (root == null) return null;
+            RoundedButton rb = root as RoundedButton;
+            if (rb != null && string.Equals(rb.Text, text, StringComparison.Ordinal))
+                return rb;
+            foreach (Control c in root.Controls)
+            {
+                RoundedButton found = FindButtonByText(c, text);
+                if (found != null) return found;
+            }
             return null;
         }
     }

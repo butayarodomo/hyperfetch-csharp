@@ -34,10 +34,8 @@ namespace HyperFetch
         private BufferedLabel _lblServerStatus;
         private BufferedLabel _lblVersionFooter;
         private PictureBox _picBrand;
-        private RoundedButton _btnSpeedLimit;
         private RoundedButton _btnThemeToggle;
         private RoundedButton _btnChromeExtension;
-        private ContextMenuStrip _speedMenu;
         private BufferedLabel _lblActiveCount;
         private TextBox _txtSearch;
         private string _searchQuery = "";
@@ -85,7 +83,10 @@ namespace HyperFetch
             _config = StorageManager.LoadConfig();
             NetworkProxyHelper.ActiveConfig = _config;
             DarkTheme.SetTheme(_config.ThemeMode);
-            GlobalSpeedLimiter.SetLimitKbps(_config.SpeedLimitKbps);
+            bool allowStartupSched;
+            int startupCap;
+            DownloadScheduler.Evaluate(_config, DateTime.Now, out allowStartupSched, out startupCap);
+            GlobalSpeedLimiter.SetLimitKbps(startupCap);
             Gofile.GlobalOptions = GofileOptions.FromConfig(_config);
             _items = StorageManager.LoadDownloads();
             _taskbarProgress = new TaskbarProgressHelper();
@@ -194,10 +195,8 @@ namespace HyperFetch
             this.BackColor = DarkTheme.BgCanvas;
             DarkTheme.ApplyDarkWindowChrome(this);
 
-            _speedMenu = BuildSpeedPresetMenu();
-
             // -----------------------------------------------------------------
-            // 1. TOP HEADER BAR (Brand Emblem + Search + Speed + Theme)
+            // 1. TOP HEADER BAR (Brand Emblem + Search + Theme)
             // -----------------------------------------------------------------
             BufferedPanel topMenuBar = new BufferedPanel();
             topMenuBar.Dock = DockStyle.Top;
@@ -285,25 +284,6 @@ namespace HyperFetch
             _btnThemeToggle.Margin = new Padding(6, 0, 0, 0);
             _btnThemeToggle.Click += (s, e) => ApplyThemeMode(DarkTheme.IsLightMode ? "Dark" : "Light");
             utilities.Controls.Add(_btnThemeToggle);
-
-            _btnSpeedLimit = DarkTheme.CreateRoundedActionButton(
-                FormatUtils.FormatSpeedButtonLabel(_config.SpeedLimitKbps), 0, 0, 154, 30, DarkTheme.BgSurface, ghostFont);
-            _btnSpeedLimit.IconName = "speed";
-            _btnSpeedLimit.IconColor = DarkTheme.AccentCyan;
-            _btnSpeedLimit.CornerRadius = 15;
-            _btnSpeedLimit.ShowBorder = true;
-            _btnSpeedLimit.Margin = new Padding(6, 0, 0, 0);
-            _btnSpeedLimit.Click += (s, e) =>
-            {
-                if (_speedMenu != null)
-                {
-                    _speedMenu.Dispose();
-                    _speedMenu = null;
-                }
-                _speedMenu = BuildSpeedPresetMenu();
-                _speedMenu.Show(_btnSpeedLimit, new Point(0, _btnSpeedLimit.Height + 4));
-            };
-            utilities.Controls.Add(_btnSpeedLimit);
 
             topMenuBar.Controls.Add(utilities);
             topMenuBar.Controls.Add(searchHost);
@@ -479,7 +459,7 @@ namespace HyperFetch
             _lblActiveCount.ForeColor = DarkTheme.TextSecondary;
             _lblActiveCount.BackColor = DarkTheme.BgCanvas;
             _lblActiveCount.Font = DarkTheme.Mono(8.5F, FontStyle.Regular);
-            _lblActiveCount.Text = "≣ 0   ↓ 0.00 MB/s";
+            _lblActiveCount.Text = "≣ 0   ↓ 0.00 Mbps";
             footer.Controls.Add(_lblActiveCount);
 
             _bottomSegBar = new SegmentVisualizerPanel();
@@ -622,42 +602,6 @@ namespace HyperFetch
             if (anyQueued) PumpDownloadQueue();
         }
 
-        private ContextMenuStrip BuildSpeedPresetMenu()
-        {
-            ContextMenuStrip menu = new ContextMenuStrip();
-            IntPtr forceHandle = menu.Handle;
-            bool isPreset = false;
-            foreach (int p in AppConstants.SpeedPresetsKbps)
-            {
-                int captured = p;
-                if (_config.SpeedLimitKbps == captured) isPreset = true;
-                string label = captured == 0 ? "Unlimited (No Limit)" : ("Limit: " + FormatUtils.FormatSpeedLimitShort(captured));
-                ToolStripMenuItem item = new ToolStripMenuItem(label, null, (s, e) => ApplySpeedLimit(captured));
-                item.Checked = (_config.SpeedLimitKbps == captured);
-                menu.Items.Add(item);
-            }
-            menu.Items.Add(new ToolStripSeparator());
-            string customLabel = (!isPreset && _config.SpeedLimitKbps > 0)
-                ? string.Format("Custom ({0})...", FormatUtils.FormatSpeedLimitShort(_config.SpeedLimitKbps))
-                : "Custom...";
-            ToolStripMenuItem customItem = new ToolStripMenuItem(customLabel, null, (s, e) => ShowCustomSpeedDialog());
-            customItem.Checked = !isPreset && _config.SpeedLimitKbps > 0;
-            menu.Items.Add(customItem);
-            DarkTheme.ApplyContextMenuTheme(menu);
-            return menu;
-        }
-
-        private void ShowCustomSpeedDialog()
-        {
-            using (CustomSpeedDialog dlg = new CustomSpeedDialog(_config.SpeedLimitKbps))
-            {
-                if (dlg.ShowDialog(this) == DialogResult.OK)
-                {
-                    ApplySpeedLimit(dlg.SelectedSpeedLimitKbps);
-                }
-            }
-        }
-
         private void ShowExtensionGuideDialog()
         {
             using (ExtensionGuideDialog dlg = new ExtensionGuideDialog(() => ExtensionRegistrar.InstallAndRegisterAll(StorageManager.BaseAppDir)))
@@ -670,13 +614,11 @@ namespace HyperFetch
         {
             int clean = Math.Max(0, kbps);
             _config.SpeedLimitKbps = clean;
-            GlobalSpeedLimiter.SetLimitKbps(clean);
+            bool allowSched;
+            int effectiveCap;
+            DownloadScheduler.Evaluate(_config, DateTime.Now, out allowSched, out effectiveCap);
+            GlobalSpeedLimiter.SetLimitKbps(effectiveCap);
             StorageManager.SaveConfig(_config);
-            if (_btnSpeedLimit != null)
-            {
-                _btnSpeedLimit.Text = FormatUtils.FormatSpeedButtonLabel(clean);
-                _btnSpeedLimit.Invalidate();
-            }
         }
 
         public void ApplyThemeMode(string mode)
@@ -716,11 +658,6 @@ namespace HyperFetch
                 _btnChromeExtension.BaseColor = DarkTheme.BgSurface;
                 _btnChromeExtension.IconColor = DarkTheme.AccentCyan;
             }
-            if (_btnSpeedLimit != null)
-            {
-                _btnSpeedLimit.BaseColor = DarkTheme.BgSurface;
-                _btnSpeedLimit.IconColor = DarkTheme.AccentCyan;
-            }
             if (_btnThemeToggle != null)
             {
                 _btnThemeToggle.BaseColor = DarkTheme.BgSurface;
@@ -737,7 +674,6 @@ namespace HyperFetch
                     : (_apiServer != null ? DarkTheme.TextAccentSuccess : DarkTheme.TextAccentDanger);
             }
             DarkTheme.ApplyContextMenuTheme(_rowMenu);
-            DarkTheme.ApplyContextMenuTheme(_speedMenu);
             DarkTheme.ApplyContextMenuTheme(_trayMenu);
             foreach (KeyValuePair<string, DownloadProgressForm> kv in _openDialogs)
             {
@@ -769,11 +705,11 @@ namespace HyperFetch
             _trayMenu.Items.Add("Pause All Downloads", null, (s, e) => PauseAll());
 
             ToolStripMenuItem speedTray = new ToolStripMenuItem("Speed Limiter");
-            int[] presets = new int[] { 0, 512, 1024, 2048, 5120, 10240 };
+            int[] presets = new int[] { 0, 122, 610, 1221, 3052, 6104, 12207 };
             foreach (int p in presets)
             {
                 int cap = p;
-                speedTray.DropDownItems.Add(cap == 0 ? "Unlimited" : FormatUtils.FormatSpeedLimitShort(cap), null, (s, e) => ApplySpeedLimit(cap));
+                speedTray.DropDownItems.Add(FormatUtils.FormatSpeedLimitMbps(cap), null, (s, e) => ApplySpeedLimit(cap));
             }
             _trayMenu.Items.Add(speedTray);
 
@@ -1892,7 +1828,38 @@ namespace HyperFetch
                 return;
             }
 
-            DownloadProgressForm dlg = new DownloadProgressForm(item, TogglePauseResume, anchorCenter ?? GetPreferredPopupAnchor());
+            DownloadWindowSettingsContext settingsCtx = new DownloadWindowSettingsContext
+            {
+                Config = _config,
+                OnApplyGlobalSpeedLimit = kbps => ApplySpeedLimit(kbps),
+                OnApplyItemSettings = (targetItem, itemLimitKbps, itemMaxConn, itemPriority) =>
+                {
+                    if (targetItem == null) return;
+                    targetItem.SpeedLimitKbps = Math.Max(0, itemLimitKbps);
+                    targetItem.MaxConnections = Math.Max(1, Math.Min(32, itemMaxConn));
+                    targetItem.Priority = Math.Max(-10, Math.Min(10, itemPriority));
+                    DownloadRunner activeRunner;
+                    if (_runners.TryGetValue(targetItem.Id, out activeRunner) && activeRunner != null)
+                    {
+                        activeRunner.UpdateSpeedLimitKbps(targetItem.SpeedLimitKbps);
+                        activeRunner.UpdateMaxConnections(targetItem.MaxConnections);
+                    }
+                    SaveDownloadsSnapshotAsync(true);
+                    _tableDirty = true;
+                },
+                OnConfigSaved = () =>
+                {
+                    NetworkProxyHelper.ActiveConfig = _config;
+                    Gofile.GlobalOptions = GofileOptions.FromConfig(_config);
+                    StorageManager.SaveConfig(_config);
+                    RefreshActiveRunnerHostRules();
+                    SyncClipboardListener();
+                    PumpDownloadQueue();
+                },
+                OnOpenFullSettings = ownerForm => ShowOptionsDialog(ownerForm)
+            };
+
+            DownloadProgressForm dlg = new DownloadProgressForm(item, TogglePauseResume, anchorCenter ?? GetPreferredPopupAnchor(), settingsCtx);
             _openDialogs[item.Id] = dlg;
             dlg.FormClosed += (s, e) =>
             {
@@ -2214,7 +2181,7 @@ namespace HyperFetch
 
             if (_lblActiveCount != null)
             {
-                string speedDisplay = activeCount > 0 ? FormatUtils.FormatSpeed(totalSpeed) : "0.00 MB/s";
+                string speedDisplay = activeCount > 0 ? FormatUtils.FormatSpeed(totalSpeed) : "0.00 Mbps";
                 string actStr = string.Format("≣ {0}   ↓ {1}", snapshot.Count, speedDisplay);
                 if (_lblActiveCount.Text != actStr) _lblActiveCount.Text = actStr;
                 Color actCol = activeCount > 0 ? DarkTheme.AccentOnSurface : DarkTheme.TextSecondary;
@@ -2711,7 +2678,23 @@ namespace HyperFetch
             }
         }
 
+        private void RefreshActiveRunnerHostRules()
+        {
+            foreach (KeyValuePair<string, DownloadRunner> kv in _runners)
+            {
+                if (kv.Value != null)
+                {
+                    try { kv.Value.RefreshHostRulesFromConfig(); } catch { }
+                }
+            }
+        }
+
         private void ShowOptionsDialog()
+        {
+            ShowOptionsDialog(this);
+        }
+
+        private bool ShowOptionsDialog(IWin32Window owner)
         {
             using (OptionsDialog dlg = new OptionsDialog(_config))
             {
@@ -2730,7 +2713,7 @@ namespace HyperFetch
                         null,
                         true);
                 };
-                if (dlg.ShowDialog(this) == DialogResult.OK)
+                if (dlg.ShowDialog(owner ?? this) == DialogResult.OK)
                 {
                     ApplySpeedLimit(dlg.NewSpeedLimitKbps);
                     ApplyThemeMode(dlg.NewThemeMode);
@@ -2738,10 +2721,13 @@ namespace HyperFetch
                     // Proxy / Gofile / HostRule / Clipboard settings take effect immediately.
                     NetworkProxyHelper.ActiveConfig = _config;
                     Gofile.GlobalOptions = GofileOptions.FromConfig(_config);
+                    RefreshActiveRunnerHostRules();
                     SyncClipboardListener();
                     PumpDownloadQueue();
+                    return true;
                 }
             }
+            return false;
         }
 
         private void InstallExtensionWithFeedback()
@@ -2777,6 +2763,7 @@ namespace HyperFetch
             _shutdownDone = true;
 
             PauseAll();
+            StorageManager.SaveConfig(_config);
             SaveDownloadsSnapshot();
             List<DownloadRunner> runnersSnap = new List<DownloadRunner>(_runners.Values);
             _runners.Clear();
@@ -2860,7 +2847,6 @@ namespace HyperFetch
                 _trayIcon = null;
             }
             if (_trayMenu != null) { _trayMenu.Dispose(); _trayMenu = null; }
-            if (_speedMenu != null) { _speedMenu.Dispose(); _speedMenu = null; }
             if (_rowMenu != null) { _rowMenu.Dispose(); _rowMenu = null; }
         }
 

@@ -131,10 +131,6 @@ namespace HyperFetch
                     baseOpts.ProxyUrl = config.ProxyUrl.Trim();
                 if (config.ProxyForAllRequests)
                     baseOpts.ProxyForAllRequests = true;
-                if (!string.IsNullOrWhiteSpace(config.GofileToken))
-                    baseOpts.AccountToken = config.GofileToken.Trim();
-                if (!string.IsNullOrWhiteSpace(config.GofileWtSalt))
-                    baseOpts.WtSalt = config.GofileWtSalt.Trim();
             }
             GofileResolution res = Gofile.Resolve(url, baseOpts);
             ShareResolutionResult outRes = new ShareResolutionResult
@@ -972,13 +968,13 @@ namespace HyperFetch
                             st.Status = SegmentStatus.Receiving;
                         }
 
-                        byte[] rawSeg = FetchBytes(item, seg.Url, token);
+                        byte[] rawSeg = FetchBytes(item, seg.Url, itemLimiter, token);
                         if (!string.IsNullOrEmpty(seg.KeyUrl))
                         {
                             byte[] keyBytes;
                             if (!keyCache.TryGetValue(seg.KeyUrl, out keyBytes))
                             {
-                                keyBytes = FetchBytes(item, seg.KeyUrl, token);
+                                keyBytes = FetchBytes(item, seg.KeyUrl, itemLimiter, token);
                                 if (keyBytes == null || keyBytes.Length != 16)
                                     throw new InvalidDataException("HLS AES-128 key must be 16 bytes.");
                                 keyCache[seg.KeyUrl] = keyBytes;
@@ -1006,10 +1002,6 @@ namespace HyperFetch
                             }
 
                             int chunk = Math.Min(65536, rawSeg.Length - offset);
-                            GlobalSpeedLimiter.Throttle(chunk, token);
-                            if (itemLimiter != null) itemLimiter.Throttle(chunk, token);
-                            if (token.IsCancellationRequested) continue;
-
                             fs.Write(rawSeg, offset, chunk);
                             offset += chunk;
                             writtenTotal += chunk;
@@ -1154,7 +1146,7 @@ namespace HyperFetch
             throw new IOException("Failed to fetch HLS playlist.");
         }
 
-        private static byte[] FetchBytes(DownloadItem item, string url, CancellationToken token)
+        private static byte[] FetchBytes(DownloadItem item, string url, PerItemSpeedLimiter itemLimiter, CancellationToken token)
         {
             const int maxAttempts = 3;
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
@@ -1168,7 +1160,23 @@ namespace HyperFetch
                     using (Stream s = resp.GetResponseStream())
                     using (MemoryStream ms = new MemoryStream())
                     {
-                        s.CopyTo(ms);
+                        byte[] buf = new byte[65536];
+                        while (!token.IsCancellationRequested)
+                        {
+                            int want = GlobalSpeedLimiter.GetRecommendedReadSize(buf.Length);
+                            if (itemLimiter != null)
+                            {
+                                int iw = itemLimiter.GetRecommendedReadSize(buf.Length);
+                                if (iw < want) want = iw;
+                            }
+                            int r = s.Read(buf, 0, want);
+                            if (r <= 0) break;
+                            GlobalSpeedLimiter.Throttle(r, token);
+                            if (itemLimiter != null) itemLimiter.Throttle(r, token);
+                            if (token.IsCancellationRequested) break;
+                            ms.Write(buf, 0, r);
+                        }
+                        token.ThrowIfCancellationRequested();
                         return ms.ToArray();
                     }
                 }

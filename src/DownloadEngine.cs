@@ -24,9 +24,29 @@ namespace HyperFetch
             get { return Instance.LimitKbps; }
         }
 
+        public static int GetRecommendedReadSize(int maxBufferSize)
+        {
+            return Instance.GetRecommendedReadSize(maxBufferSize);
+        }
+
         public static void SetLimitKbps(int kbps)
         {
             Instance.SetLimitKbps(kbps);
+        }
+
+        public static int ThrottleSome(int maxBytes, CancellationToken token)
+        {
+            return Instance.ThrottleSome(maxBytes, token);
+        }
+
+        public static int ThrottleSome(int maxBytes, CancellationToken token, out int reservationGen)
+        {
+            return Instance.ThrottleSome(maxBytes, token, out reservationGen);
+        }
+
+        public static void RefundBytes(int unusedBytes, int reservationGen)
+        {
+            Instance.RefundBytes(unusedBytes, reservationGen);
         }
 
         public static void Throttle(int bytesCount, CancellationToken token)
@@ -67,6 +87,7 @@ namespace HyperFetch
         private volatile string _workFilePath;
         private int _hostRuleMaxConnections;
         private int _hostRuleSpeedKbps;
+        private int _scaleCheckRequested;
         private int _activeWorkers;
         private int _peakActiveWorkers;
         private int _effectiveConnections;
@@ -120,11 +141,12 @@ namespace HyperFetch
             if (!_isRunning || _disposed) return true;
             try
             {
-                lock (_disposeLock)
-                {
-                    if (_disposed) return true;
-                    return _stoppedEvent.Wait(timeoutMs);
-                }
+                // Do not hold _disposeLock while waiting: ExecuteDownloadAsync's finally and Dispose acquire it.
+                return _stoppedEvent.Wait(timeoutMs);
+            }
+            catch (ObjectDisposedException)
+            {
+                return true;
             }
             catch
             {
@@ -145,6 +167,7 @@ namespace HyperFetch
                     try { cts.Cancel(); } catch { }
                     try { cts.Dispose(); } catch { }
                 }
+                try { _stoppedEvent.Set(); } catch { }
                 try { _stoppedEvent.Dispose(); } catch { }
             }
         }
@@ -170,6 +193,81 @@ namespace HyperFetch
         {
             if (_item != null) _item.SpeedLimitKbps = Math.Max(0, kbps);
             RefreshEffectiveItemLimiter();
+        }
+
+        public void UpdateMaxConnections(int maxConnections)
+        {
+            int clamped = Math.Max(1, Math.Min(32, maxConnections));
+            if (_item != null) _item.MaxConnections = clamped;
+            int effective = NormalizedMaxConnections();
+            Interlocked.Exchange(ref _effectiveConnections, effective);
+            if (_item != null) _item.AdaptiveConnections = effective;
+            Interlocked.Exchange(ref _scaleCheckRequested, 1);
+        }
+
+        public void RefreshHostRulesFromConfig()
+        {
+            HostRule rule = _item != null ? NetworkProxyHelper.MatchHostRule(_item.Url, NetworkProxyHelper.ActiveConfig) : null;
+            ApplyHostRuleLimits(rule);
+            int effective = NormalizedMaxConnections();
+            Interlocked.Exchange(ref _effectiveConnections, effective);
+            if (_item != null) _item.AdaptiveConnections = effective;
+            Interlocked.Exchange(ref _scaleCheckRequested, 1);
+        }
+
+        private void ApplyHostRuleLimits(HostRule hostRule)
+        {
+            int nextMaxConn = (hostRule != null && hostRule.MaxConnections > 0)
+                ? Math.Max(1, Math.Min(32, hostRule.MaxConnections))
+                : 0;
+            int nextSpeedKbps = (hostRule != null && hostRule.SpeedLimitKbps > 0)
+                ? hostRule.SpeedLimitKbps
+                : 0;
+
+            int prevMaxConn = Interlocked.Exchange(ref _hostRuleMaxConnections, nextMaxConn);
+            if (prevMaxConn != nextMaxConn && _effectiveConnections > 0)
+            {
+                int effective = NormalizedMaxConnections();
+                Interlocked.Exchange(ref _effectiveConnections, effective);
+                if (_item != null) _item.AdaptiveConnections = effective;
+                if (nextMaxConn == 0 || (prevMaxConn > 0 && nextMaxConn > prevMaxConn))
+                    Interlocked.Exchange(ref _scaleCheckRequested, 1);
+            }
+
+            if (Interlocked.Exchange(ref _hostRuleSpeedKbps, nextSpeedKbps) != nextSpeedKbps)
+            {
+                RefreshEffectiveItemLimiter();
+            }
+        }
+
+        private int GetEffectiveReadSize(int maxBufferSize)
+        {
+            int g = GlobalSpeedLimiter.GetRecommendedReadSize(maxBufferSize);
+            int it = _itemLimiter.GetRecommendedReadSize(maxBufferSize);
+            return g < it ? g : it;
+        }
+
+        private int ThrottleBothSome(int maxBytes, CancellationToken token)
+        {
+            int gGen;
+            int gSlice = GlobalSpeedLimiter.ThrottleSome(maxBytes, token, out gGen);
+            if (gSlice <= 0 || token.IsCancellationRequested)
+            {
+                if (gSlice > 0) GlobalSpeedLimiter.RefundBytes(gSlice, gGen);
+                return 0;
+            }
+            int itGen;
+            int itSlice = _itemLimiter.ThrottleSome(gSlice, token, out itGen);
+            if (itSlice < gSlice)
+            {
+                GlobalSpeedLimiter.RefundBytes(gSlice - Math.Max(0, itSlice), gGen);
+            }
+            if (itSlice <= 0 || token.IsCancellationRequested)
+            {
+                if (itSlice > 0) _itemLimiter.RefundBytes(itSlice, itGen);
+                return 0;
+            }
+            return itSlice;
         }
 
         private void RefreshEffectiveItemLimiter()
@@ -367,16 +465,7 @@ namespace HyperFetch
             {
                 try { req.Headers.Remove("Authorization"); } catch { }
             }
-            if (hostRule != null)
-            {
-                if (hostRule.MaxConnections > 0)
-                    _hostRuleMaxConnections = Math.Max(1, Math.Min(32, hostRule.MaxConnections));
-                if (hostRule.SpeedLimitKbps > 0 && _hostRuleSpeedKbps != hostRule.SpeedLimitKbps)
-                {
-                    _hostRuleSpeedKbps = hostRule.SpeedLimitKbps;
-                    RefreshEffectiveItemLimiter();
-                }
-            }
+            ApplyHostRuleLimits(hostRule);
 
             Dictionary<string, string> headersSnap = null;
             if (_item != null)
@@ -2212,7 +2301,12 @@ namespace HyperFetch
                             if (elapsedSec >= 0.4)
                             {
                                 double instSpeed = Math.Max(0, (nowBytes - lastBytes) / elapsedSec);
-                                _item.SpeedBps = _item.SpeedBps <= 0 ? instSpeed : (_item.SpeedBps * 0.6 + instSpeed * 0.4);
+                                if (_item.SpeedBps <= 0)
+                                    _item.SpeedBps = instSpeed;
+                                else if (instSpeed < _item.SpeedBps * 0.7)
+                                    _item.SpeedBps = _item.SpeedBps * 0.2 + instSpeed * 0.8;
+                                else
+                                    _item.SpeedBps = _item.SpeedBps * 0.5 + instSpeed * 0.5;
                                 lastBytes = nowBytes;
                                 speedSw.Restart();
                             }
@@ -2751,28 +2845,33 @@ namespace HyperFetch
                                         long windowBytes = 0;
                                         int read = firstRead;
                                         bool useFirst = read > 0;
-                                        while (!token.IsCancellationRequested && (useFirst || (read = netStream.Read(buffer, 0, buffer.Length)) > 0))
+                                        while (!token.IsCancellationRequested && (useFirst || (read = netStream.Read(buffer, 0, GetEffectiveReadSize(buffer.Length))) > 0))
                                         {
                                             useFirst = false;
-                                            GlobalSpeedLimiter.Throttle(read, token);
-                                            _itemLimiter.Throttle(read, token);
-                                            if (token.IsCancellationRequested) break;
-                                            fs.Write(buffer, 0, read);
-                                            long newCur;
-                                            lock (_segLock)
+                                            int offset = 0;
+                                            while (offset < read && !token.IsCancellationRequested)
                                             {
-                                                seg.CurrentByte += read;
-                                                newCur = seg.CurrentByte;
-                                            }
-                                            _item.DownloadedBytes = newCur;
-                                            TouchProgress();
-                                            windowBytes += read;
-                                            if (segSw.ElapsedMilliseconds >= 400)
-                                            {
-                                                double bps = windowBytes / segSw.Elapsed.TotalSeconds;
-                                                lock (_segLock) { seg.SpeedBps = bps; }
-                                                windowBytes = 0;
-                                                segSw.Restart();
+                                                int maxChunk = Math.Min(read - offset, GetEffectiveReadSize(read - offset));
+                                                int slice = ThrottleBothSome(maxChunk, token);
+                                                if (slice <= 0 || token.IsCancellationRequested) break;
+                                                fs.Write(buffer, offset, slice);
+                                                offset += slice;
+                                                long newCur;
+                                                lock (_segLock)
+                                                {
+                                                    seg.CurrentByte += slice;
+                                                    newCur = seg.CurrentByte;
+                                                }
+                                                _item.DownloadedBytes = newCur;
+                                                TouchProgress();
+                                                windowBytes += slice;
+                                                if (segSw.ElapsedMilliseconds >= 400)
+                                                {
+                                                    double bps = windowBytes / segSw.Elapsed.TotalSeconds;
+                                                    lock (_segLock) { seg.SpeedBps = bps; }
+                                                    windowBytes = 0;
+                                                    segSw.Restart();
+                                                }
                                             }
                                         }
                                     }
@@ -2983,7 +3082,45 @@ namespace HyperFetch
 
                         try
                         {
-                            Task.WaitAll(snapshot);
+                            while (true)
+                            {
+                                Task[] liveSnap;
+                                lock (taskListLock)
+                                {
+                                    runningTasks.RemoveAll(t => t.IsCompleted);
+                                    liveSnap = runningTasks.ToArray();
+                                }
+                                if (liveSnap.Length == 0) break;
+
+                                int doneIdx = Task.WaitAny(liveSnap, 350);
+                                if (doneIdx >= 0)
+                                {
+                                    Task finished = liveSnap[doneIdx];
+                                    if (finished.IsFaulted && finished.Exception != null && _workerFailure == null)
+                                    {
+                                        AggregateException flat = finished.Exception.Flatten();
+                                        _workerFailure = flat.InnerExceptions.Count > 0 ? flat.InnerExceptions[0] : (Exception)finished.Exception;
+                                    }
+                                    break;
+                                }
+
+                                if (_workerFailure != null || _rangeNotHonored || token.IsCancellationRequested || workerToken.IsCancellationRequested)
+                                    break;
+
+                                if (Interlocked.Exchange(ref _scaleCheckRequested, 0) == 1)
+                                {
+                                    int scaled = 0;
+                                    while (!workerToken.IsCancellationRequested &&
+                                           Thread.VolatileRead(ref _activeWorkers) < EffectiveConnections)
+                                    {
+                                        SegmentState extra = TryClaimNextPendingSegment();
+                                        if (extra == null) break;
+                                        spawnWorker(extra);
+                                        scaled++;
+                                    }
+                                    if (scaled > 0) continue;
+                                }
+                            }
                         }
                         catch (AggregateException ae)
                         {
@@ -2997,8 +3134,8 @@ namespace HyperFetch
                         bool newer;
                         lock (taskListLock)
                         {
-                            newer = runningTasks.Count != snapshot.Length;
                             runningTasks.RemoveAll(t => t.IsCompleted);
+                            newer = runningTasks.Count > 0;
                         }
                         if (newer) continue;
 
@@ -3274,7 +3411,7 @@ namespace HyperFetch
 
                                 while (!workerToken.IsCancellationRequested)
                                 {
-                                    int read = netStream.Read(buffer, 0, buffer.Length);
+                                    int read = netStream.Read(buffer, 0, GetEffectiveReadSize(buffer.Length));
                                     if (read <= 0) break;
 
                                     long writeOffset = 0;
@@ -3299,32 +3436,52 @@ namespace HyperFetch
                                     {
                                         try
                                         {
-                                            GlobalSpeedLimiter.Throttle(toWrite, workerToken);
-                                            _itemLimiter.Throttle(toWrite, workerToken);
-                                            if (workerToken.IsCancellationRequested) break;
-
-                                            if (fs.Position != writeOffset)
-                                                fs.Seek(writeOffset, SeekOrigin.Begin);
-
-                                            fs.Write(buffer, 0, toWrite);
-                                            bytesReadFromResp += toWrite;
-                                            bytesSinceFlush += toWrite;
-
-                                            if (bytesSinceFlush >= 2 * 1024 * 1024)
+                                            int offset = 0;
+                                            long curWriteOffset = writeOffset;
+                                            while (offset < toWrite && !workerToken.IsCancellationRequested)
                                             {
-                                                fs.Flush();
-                                                bytesSinceFlush = 0;
+                                                int maxChunk = Math.Min(toWrite - offset, GetEffectiveReadSize(toWrite - offset));
+                                                int slice = ThrottleBothSome(maxChunk, workerToken);
+                                                if (slice <= 0 || workerToken.IsCancellationRequested) break;
+
+                                                if (fs.Position != curWriteOffset)
+                                                    fs.Seek(curWriteOffset, SeekOrigin.Begin);
+
+                                                fs.Write(buffer, offset, slice);
+                                                offset += slice;
+                                                curWriteOffset += slice;
+                                                bytesReadFromResp += slice;
+                                                bytesSinceFlush += slice;
+
+                                                if (bytesSinceFlush >= 2 * 1024 * 1024)
+                                                {
+                                                    fs.Flush();
+                                                    bytesSinceFlush = 0;
+                                                    lock (_segLock)
+                                                    {
+                                                        _segFlushedByte[seg.Id] = curWriteOffset;
+                                                    }
+                                                }
+
                                                 lock (_segLock)
                                                 {
-                                                    _segFlushedByte[seg.Id] = writeOffset + toWrite;
+                                                    seg.CurrentByte = curWriteOffset;
+                                                    if (seg.CurrentByte > seg.EndByte || seg.CurrentByte > respEnd)
+                                                        done = true;
                                                 }
-                                            }
 
-                                            lock (_segLock)
-                                            {
-                                                seg.CurrentByte = writeOffset + toWrite;
-                                                if (seg.CurrentByte > seg.EndByte || seg.CurrentByte > respEnd)
-                                                    done = true;
+                                                TouchProgress();
+                                                windowBytes += slice;
+                                                if (segSw.ElapsedMilliseconds >= 400)
+                                                {
+                                                    double speedBps = windowBytes / segSw.Elapsed.TotalSeconds;
+                                                    lock (_segLock)
+                                                    {
+                                                        seg.SpeedBps = speedBps;
+                                                    }
+                                                    windowBytes = 0;
+                                                    segSw.Restart();
+                                                }
                                             }
                                         }
                                         finally
@@ -3333,19 +3490,6 @@ namespace HyperFetch
                                             {
                                                 _segReservedEnd.Remove(seg.Id);
                                             }
-                                        }
-
-                                        TouchProgress();
-                                        windowBytes += toWrite;
-                                        if (segSw.ElapsedMilliseconds >= 400)
-                                        {
-                                            double speedBps = windowBytes / segSw.Elapsed.TotalSeconds;
-                                            lock (_segLock)
-                                            {
-                                                seg.SpeedBps = speedBps;
-                                            }
-                                            windowBytes = 0;
-                                            segSw.Restart();
                                         }
                                     }
 
